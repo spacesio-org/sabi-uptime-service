@@ -76,6 +76,7 @@
         "axios": "~0.30.0",
         "badge-maker": "~3.3.1",
         "bcryptjs": "~2.4.3",
+        "buffer-equal-constant-time": "file:extra/buffer-equal-constant-time",
         "chardet": "~1.4.0",
         "check-password-strength": "^2.0.5",
         "cheerio": "~1.0.0-rc.12",
@@ -211,5 +212,8 @@
         "vuedraggable": "~4.1.0",
         "wait-on": "^7.2.0",
         "whatwg-url": "~12.0.1"
+    },
+    "overrides": {
+        "buffer-equal-constant-time": "$buffer-equal-constant-time"
     }
 }

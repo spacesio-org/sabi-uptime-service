@@ -76,7 +76,6 @@
         "axios": "~0.30.0",
         "badge-maker": "~3.3.1",
         "bcryptjs": "~2.4.3",
-        "buffer-equal-constant-time": "file:extra/buffer-equal-constant-time",
         "chardet": "~1.4.0",
         "check-password-strength": "^2.0.5",
         "cheerio": "~1.0.0-rc.12",
@@ -105,7 +104,7 @@
         "isomorphic-ws": "^5.0.0",
         "jsesc": "~3.0.2",
         "jsonata": "^2.0.3",
-        "jsonwebtoken": "~9.0.0",
+        "jsonwebtoken": "~9.0.3",
         "jwt-decode": "~3.1.2",
         "kafkajs": "^2.2.4",
         "knex": "~3.1.0",
@@ -212,8 +211,5 @@
         "vuedraggable": "~4.1.0",
         "wait-on": "^7.2.0",
         "whatwg-url": "~12.0.1"
-    },
-    "overrides": {
-        "buffer-equal-constant-time": "$buffer-equal-constant-time"
     }
 }

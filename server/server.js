@@ -233,6 +233,14 @@ let needSetup = false;
         });
     });
 
+    // Public health check, served at the app root (no /api prefix)
+    app.get("/public/health", (request, response) => {
+        response.status(200).json({
+            status: "ok",
+            service: "sabi-uptime-service",
+        });
+    });
+
     if (isDev) {
         app.use(express.urlencoded({ extended: true }));
         app.post("/test-webhook", async (request, response) => {

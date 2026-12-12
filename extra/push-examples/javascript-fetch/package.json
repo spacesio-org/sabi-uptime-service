@@ -1,5 +1,5 @@
 {
   "scripts": {
-    "start": "node initiate && node index.js"
+    "start": "node init && node initiate && node index.js"
   }
 }

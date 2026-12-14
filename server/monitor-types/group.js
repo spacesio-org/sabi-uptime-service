@@ -1,3 +1,4 @@
+const { R } = require("redbean-node");
 const { UP, PENDING, DOWN } = require("../../src/util");
 const { MonitorType } = require("./monitor-type");
 const Monitor = require("../model/monitor");
@@ -14,21 +15,44 @@ class GroupMonitorType extends MonitorType {
         if (children.length > 0) {
             heartbeat.status = UP;
             heartbeat.msg = "All children up and running";
+
+            // Load the latest heartbeat of all children in one query instead of one query per child
+            const activeChildIDs = children.filter(child => child.active).map(child => child.id);
+            const lastBeatStatusByMonitor = new Map();
+            if (activeChildIDs.length > 0) {
+                const placeholders = activeChildIDs.map(() => "?").join(",");
+                const lastBeats = await R.getAll(`
+                    SELECT h.monitor_id, h.status
+                    FROM heartbeat h
+                    JOIN (
+                        SELECT MAX(id) AS id
+                        FROM heartbeat
+                        WHERE monitor_id IN (${placeholders})
+                        GROUP BY monitor_id
+                    ) latest ON h.id = latest.id
+                `, activeChildIDs);
+                for (const lastBeat of lastBeats) {
+                    lastBeatStatusByMonitor.set(lastBeat.monitor_id, lastBeat.status);
+                }
+            }
+
             for (const child of children) {
                 if (!child.active) {
                     // Ignore inactive childs
                     continue;
                 }
-                const lastBeat = await Monitor.getPreviousHeartbeat(child.id);
 
                 // Only change state if the monitor is in worse conditions then the ones before
                 // lastBeat.status could be null
-                if (!lastBeat) {
+                if (!lastBeatStatusByMonitor.has(child.id)) {
                     heartbeat.status = PENDING;
-                } else if (heartbeat.status === UP && (lastBeat.status === PENDING || lastBeat.status === DOWN)) {
-                    heartbeat.status = lastBeat.status;
-                } else if (heartbeat.status === PENDING && lastBeat.status === DOWN) {
-                    heartbeat.status = lastBeat.status;
+                } else {
+                    const lastBeatStatus = lastBeatStatusByMonitor.get(child.id);
+                    if (heartbeat.status === UP && (lastBeatStatus === PENDING || lastBeatStatus === DOWN)) {
+                        heartbeat.status = lastBeatStatus;
+                    } else if (heartbeat.status === PENDING && lastBeatStatus === DOWN) {
+                        heartbeat.status = lastBeatStatus;
+                    }
                 }
             }
 

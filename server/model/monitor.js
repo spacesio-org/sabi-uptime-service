@@ -46,9 +46,10 @@ class Monitor extends BeanModel {
      * @param {boolean} showTags Include tags in JSON
      * @param {boolean} certExpiry Include certificate expiry info in
      * JSON
+     * @param {object|null} preloadData Batch-preloaded tags / cert expiry info (see preparePublicPreloadData)
      * @returns {Promise<object>} Object ready to parse
      */
-    async toPublicJSON(showTags = false, certExpiry = false) {
+    async toPublicJSON(showTags = false, certExpiry = false, preloadData = null) {
         let obj = {
             id: this.id,
             name: this.name,
@@ -61,11 +62,18 @@ class Monitor extends BeanModel {
         }
 
         if (showTags) {
-            obj.tags = await this.getTags();
+            if (preloadData && preloadData.tags && preloadData.tags.has(this.id)) {
+                obj.tags = preloadData.tags.get(this.id);
+            } else {
+                obj.tags = await this.getTags();
+            }
         }
 
         if (certExpiry && (this.type === "http" || this.type === "keyword" || this.type === "json-query") && this.getURLProtocol() === "https:") {
-            const { certExpiryDaysRemaining, validCert } = await this.getCertExpiry(this.id);
+            const certInfo = (preloadData && preloadData.certExpiry && preloadData.certExpiry.has(this.id))
+                ? preloadData.certExpiry.get(this.id)
+                : await this.getCertExpiry(this.id);
+            const { certExpiryDaysRemaining, validCert } = certInfo;
             obj.certExpiryDaysRemaining = certExpiryDaysRemaining;
             obj.validCert = validCert;
         }
@@ -1181,8 +1189,11 @@ class Monitor extends BeanModel {
 
         }
 
-        tlsInfoBean.info_json = JSON.stringify(checkCertificateResult);
-        await R.store(tlsInfoBean);
+        const infoJson = JSON.stringify(checkCertificateResult);
+        if (tlsInfoBean.info_json !== infoJson) {
+            tlsInfoBean.info_json = infoJson;
+            await R.store(tlsInfoBean);
+        }
 
         return checkCertificateResult;
     }
@@ -1332,22 +1343,30 @@ class Monitor extends BeanModel {
 
             let msg = `[${monitor.name}] [${text}] ${bean.msg}`;
 
+            if (notificationList.length === 0) {
+                return;
+            }
+
+            // Preload once per notification batch instead of on every provider iteration
+            const monitorData = [{ id: monitor.id,
+                active: monitor.active,
+                name: monitor.name
+            }];
+            const preloadData = await Monitor.preparePreloadData(monitorData);
+            const timezone = await UptimeKumaServer.getInstance().getTimezone();
+            const timezoneOffset = UptimeKumaServer.getInstance().getTimezoneOffset();
+
             for (let notification of notificationList) {
                 try {
                     const heartbeatJSON = bean.toJSON();
-                    const monitorData = [{ id: monitor.id,
-                        active: monitor.active,
-                        name: monitor.name
-                    }];
-                    const preloadData = await Monitor.preparePreloadData(monitorData);
                     // Prevent if the msg is undefined, notifications such as Discord cannot send out.
                     if (!heartbeatJSON["msg"]) {
                         heartbeatJSON["msg"] = "N/A";
                     }
 
                     // Also provide the time in server timezone
-                    heartbeatJSON["timezone"] = await UptimeKumaServer.getInstance().getTimezone();
-                    heartbeatJSON["timezoneOffset"] = UptimeKumaServer.getInstance().getTimezoneOffset();
+                    heartbeatJSON["timezone"] = timezone;
+                    heartbeatJSON["timezoneOffset"] = timezoneOffset;
                     heartbeatJSON["localDateTime"] = dayjs.utc(heartbeatJSON["time"]).tz(heartbeatJSON["timezone"]).format(SQL_DATETIME_FORMAT);
 
                     await Notification.send(JSON.parse(notification.config), msg, monitor.toJSON(preloadData, false), heartbeatJSON);
@@ -1426,7 +1445,7 @@ class Monitor extends BeanModel {
      */
     async sendCertNotificationByTargetDays(certCN, certType, daysRemaining, targetDays, notificationList) {
 
-        let row = await R.getRow("SELECT * FROM notification_sent_history WHERE type = ? AND monitor_id = ? AND days <= ?", [
+        let row = await R.getRow("SELECT id FROM notification_sent_history WHERE type = ? AND monitor_id = ? AND days <= ?", [
             "certificate",
             this.id,
             targetDays,
@@ -1478,13 +1497,20 @@ class Monitor extends BeanModel {
      * @returns {Promise<boolean>} Is the monitor under maintenance
      */
     static async isUnderMaintenance(monitorID) {
+        const server = UptimeKumaServer.getInstance();
+        // No maintenance is loaded in memory, so getMaintenance() below can never resolve to an active one.
+        // Avoid the DB round trip on every heartbeat tick.
+        if (Object.keys(server.maintenanceList).length === 0) {
+            return false;
+        }
+
         const maintenanceIDList = await R.getCol(`
             SELECT maintenance_id FROM monitor_maintenance
             WHERE monitor_id = ?
         `, [ monitorID ]);
 
         for (const maintenanceID of maintenanceIDList) {
-            const maintenance = await UptimeKumaServer.getInstance().getMaintenance(maintenanceID);
+            const maintenance = server.getMaintenance(maintenanceID);
             if (maintenance && await maintenance.isUnderMaintenance()) {
                 return true;
             }
@@ -1565,6 +1591,97 @@ class Monitor extends BeanModel {
     }
 
     /**
+     * Prepare batch preloaded tags / certificate expiry for public monitor JSON.
+     * Allows callers (e.g. status pages) to avoid a tags / tls-info query per monitor.
+     * @param {Array} monitors Monitor beans (only id is used)
+     * @param {boolean} showTags Include tags
+     * @param {boolean} certExpiry Include certificate expiry info
+     * @returns {Promise<{tags: Map, certExpiry: Map}>} Preload maps keyed by monitor id
+     */
+    static async preparePublicPreloadData(monitors, showTags = false, certExpiry = false) {
+        const tagsMap = new Map();
+        const certExpiryMap = new Map();
+
+        const monitorIDs = [];
+        const seen = new Set();
+        for (const monitor of monitors) {
+            if (!seen.has(monitor.id)) {
+                seen.add(monitor.id);
+                monitorIDs.push(monitor.id);
+            }
+        }
+
+        if (monitorIDs.length === 0) {
+            return {
+                tags: tagsMap,
+                certExpiry: certExpiryMap,
+            };
+        }
+
+        const placeholders = monitorIDs.map(() => "?").join(",");
+
+        const [ tagRows, tlsInfoRows ] = await Promise.all([
+            showTags
+                ? R.getAll(`
+                    SELECT mt.*, tag.name, tag.color
+                    FROM monitor_tag mt
+                    JOIN tag ON mt.tag_id = tag.id
+                    WHERE mt.monitor_id IN (${placeholders})
+                    ORDER BY tag.name
+                `, monitorIDs)
+                : Promise.resolve(null),
+            certExpiry
+                ? R.getAll(`
+                    SELECT monitor_id, info_json
+                    FROM monitor_tls_info
+                    WHERE monitor_id IN (${placeholders})
+                `, monitorIDs)
+                : Promise.resolve(null),
+        ]);
+
+        if (showTags) {
+            for (const monitorID of monitorIDs) {
+                tagsMap.set(monitorID, []);
+            }
+            for (const row of tagRows) {
+                if (!tagsMap.has(row.monitor_id)) {
+                    tagsMap.set(row.monitor_id, []);
+                }
+                tagsMap.get(row.monitor_id).push(row);
+            }
+        }
+
+        if (certExpiry) {
+            for (const monitorID of monitorIDs) {
+                certExpiryMap.set(monitorID, {
+                    certExpiryDaysRemaining: "",
+                    validCert: false
+                });
+            }
+            const seenTls = new Set();
+            for (const row of tlsInfoRows) {
+                // Match getCertExpiry(): read the first monitor_tls_info row for the monitor
+                if (seenTls.has(row.monitor_id)) {
+                    continue;
+                }
+                seenTls.add(row.monitor_id);
+                const tlsInfo = JSON.parse(row.info_json);
+                if (tlsInfo?.valid && tlsInfo?.certInfo?.daysRemaining) {
+                    certExpiryMap.set(row.monitor_id, {
+                        certExpiryDaysRemaining: tlsInfo.certInfo.daysRemaining,
+                        validCert: true
+                    });
+                }
+            }
+        }
+
+        return {
+            tags: tagsMap,
+            certExpiry: certExpiryMap,
+        };
+    }
+
+    /**
      * prepare preloaded data for efficient access
      * @param {Array} monitorData IDs & active field of monitor to get
      * @returns {Promise<LooseObject<any>>} object
@@ -1581,13 +1698,128 @@ class Monitor extends BeanModel {
 
         if (monitorData.length > 0) {
             const monitorIDs = monitorData.map(monitor => monitor.id);
-            const notifications = await Monitor.getMonitorNotification(monitorIDs);
-            const tags = await Monitor.getMonitorTag(monitorIDs);
-            const maintenanceStatuses = await Promise.all(monitorData.map(monitor => Monitor.isUnderMaintenance(monitor.id)));
-            const childrenIDs = await Promise.all(monitorData.map(monitor => Monitor.getAllChildrenIDs(monitor.id)));
-            const activeStatuses = await Promise.all(monitorData.map(monitor => Monitor.isActive(monitor.id, monitor.active)));
-            const forceInactiveStatuses = await Promise.all(monitorData.map(monitor => Monitor.isParentActive(monitor.id)));
-            const paths = await Promise.all(monitorData.map(monitor => Monitor.getAllPath(monitor.id, monitor.name)));
+            const server = UptimeKumaServer.getInstance();
+            const hasMaintenance = Object.keys(server.maintenanceList).length > 0;
+
+            // Batch all preload queries instead of issuing per-monitor queries:
+            // notifications, tags, full monitor hierarchy (id/name/parent/active) and maintenance links.
+            const [ notifications, tags, allMonitors, maintenanceLinks ] = await Promise.all([
+                Monitor.getMonitorNotification(monitorIDs),
+                Monitor.getMonitorTag(monitorIDs),
+                R.getAll("SELECT id, name, parent, active FROM monitor ORDER BY id ASC"),
+                hasMaintenance
+                    ? R.getAll("SELECT monitor_id, maintenance_id FROM monitor_maintenance")
+                    : Promise.resolve([]),
+            ]);
+
+            // Build in-memory hierarchy maps once (replaces recursive getParent/getChildren queries)
+            const monitorsByID = new Map();
+            const childrenMap = new Map();
+
+            for (const row of allMonitors) {
+                monitorsByID.set(row.id, row);
+                if (row.parent !== null && row.parent !== undefined) {
+                    if (!childrenMap.has(row.parent)) {
+                        childrenMap.set(row.parent, []);
+                    }
+                    childrenMap.get(row.parent).push(row.id);
+                }
+            }
+
+            const parentOf = (monitorID) => {
+                const monitor = monitorsByID.get(monitorID);
+                if (!monitor || monitor.parent === null || monitor.parent === undefined) {
+                    return null;
+                }
+                return monitorsByID.get(monitor.parent) || null;
+            };
+
+            const getChildrenIDsFromMap = (monitorID) => {
+                const childrenIDs = [];
+                const visited = new Set();
+                const walk = (id) => {
+                    const childIDs = childrenMap.get(id) || [];
+                    for (const childID of childIDs) {
+                        if (visited.has(childID)) {
+                            continue;
+                        }
+                        visited.add(childID);
+                        childrenIDs.push(childID);
+                        walk(childID);
+                    }
+                };
+                walk(monitorID);
+                return childrenIDs;
+            };
+
+            const getPathFromMap = (monitorID, name) => {
+                const path = [ name ];
+                const visited = new Set();
+                let parent = parentOf(monitorID);
+                while (parent !== null && !visited.has(parent.id)) {
+                    visited.add(parent.id);
+                    path.unshift(parent.name);
+                    parent = parentOf(parent.id);
+                }
+                return path;
+            };
+
+            // Mirrors recursive isParentActive(): parent.active && parentActive, true when no parent
+            const isParentActiveFromMap = (monitorID) => {
+                const chain = [];
+                const visited = new Set();
+                let parent = parentOf(monitorID);
+                while (parent !== null && !visited.has(parent.id)) {
+                    visited.add(parent.id);
+                    chain.push(parent);
+                    parent = parentOf(parent.id);
+                }
+                let result = true;
+                for (let i = chain.length - 1; i >= 0; i--) {
+                    result = chain[i].active && result;
+                }
+                return result;
+            };
+
+            const maintenanceByMonitor = new Map();
+            for (const link of maintenanceLinks) {
+                if (!maintenanceByMonitor.has(link.monitor_id)) {
+                    maintenanceByMonitor.set(link.monitor_id, []);
+                }
+                maintenanceByMonitor.get(link.monitor_id).push(link.maintenance_id);
+            }
+
+            const maintenanceStatusCache = new Map();
+            const isUnderMaintenanceFromMap = async (monitorID, visited = new Set()) => {
+                if (visited.has(monitorID)) {
+                    return false;
+                }
+                visited.add(monitorID);
+
+                const maintenanceIDs = maintenanceByMonitor.get(monitorID) || [];
+                for (const maintenanceID of maintenanceIDs) {
+                    if (!maintenanceStatusCache.has(maintenanceID)) {
+                        const maintenance = server.getMaintenance(maintenanceID);
+                        maintenanceStatusCache.set(maintenanceID, maintenance ? await maintenance.isUnderMaintenance() : false);
+                    }
+                    if (maintenanceStatusCache.get(maintenanceID)) {
+                        return true;
+                    }
+                }
+
+                const parent = parentOf(monitorID);
+                if (parent !== null) {
+                    return await isUnderMaintenanceFromMap(parent.id, visited);
+                }
+
+                return false;
+            };
+
+            const maintenanceStatuses = await Promise.all(monitorData.map(monitor => isUnderMaintenanceFromMap(monitor.id)));
+            const childrenIDs = monitorData.map(monitor => getChildrenIDsFromMap(monitor.id));
+            const forceInactiveStatuses = monitorData.map(monitor => isParentActiveFromMap(monitor.id));
+            const activeStatuses = monitorData.map((monitor, index) => (monitor.active === 1) && forceInactiveStatuses[index]);
+            const paths = monitorData.map(monitor => getPathFromMap(monitor.id, monitor.name));
 
             notifications.forEach(row => {
                 if (!notificationsMap.has(row.monitor_id)) {
@@ -1648,7 +1880,7 @@ class Monitor extends BeanModel {
      */
     static async getParent(monitorID) {
         return await R.getRow(`
-            SELECT parent.* FROM monitor parent
+            SELECT parent.id, parent.name, parent.parent, parent.active FROM monitor parent
     		LEFT JOIN monitor child
     			ON child.parent = parent.id
             WHERE child.id = ?
@@ -1664,7 +1896,7 @@ class Monitor extends BeanModel {
      */
     static async getChildren(monitorID) {
         return await R.getAll(`
-            SELECT * FROM monitor
+            SELECT id, parent, active FROM monitor
             WHERE parent = ?
         `, [
             monitorID,

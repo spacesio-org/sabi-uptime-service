@@ -2,6 +2,7 @@ const { BeanModel } = require("redbean-node/dist/bean-model");
 const { R } = require("redbean-node");
 const cheerio = require("cheerio");
 const { UptimeKumaServer } = require("../uptime-kuma-server");
+const Monitor = require("./monitor");
 const jsesc = require("jsesc");
 const googleAnalytics = require("../google-analytics");
 const { marked } = require("marked");
@@ -228,10 +229,42 @@ class StatusPage extends BeanModel {
 
         let heartbeats = [];
 
-        for (let groupBean of list) {
-            let monitorGroup = await groupBean.toPublicJSON(showTags, config?.showCertificateExpiry);
+        // Preload monitor lists, tags and certificate expiry in batch across all groups
+        const monitorLists = await Promise.all(list.map(groupBean => groupBean.getMonitorList()));
+        const allMonitors = monitorLists.flat();
+        const preloadData = await Monitor.preparePublicPreloadData(allMonitors, showTags, config?.showCertificateExpiry);
+
+        const publicMonitors = [];
+        for (let i = 0; i < list.length; i++) {
+            let monitorGroup = await list[i].toPublicJSON(showTags, config?.showCertificateExpiry, preloadData, monitorLists[i]);
             for (const monitor of monitorGroup.monitorList) {
-                const heartbeat = await R.findOne("heartbeat", "monitor_id = ? ORDER BY time DESC", [ monitor.id ]);
+                publicMonitors.push(monitor);
+            }
+        }
+
+        if (publicMonitors.length > 0) {
+            const monitorIDs = publicMonitors.map(monitor => monitor.id);
+            const placeholders = monitorIDs.map(() => "?").join(",");
+
+            // Latest heartbeat per monitor in a single query
+            const latestHeartbeats = await R.getAll(`
+                SELECT monitor_id, status, time
+                FROM (
+                    SELECT monitor_id, status, time,
+                        ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY time DESC) AS rn
+                    FROM heartbeat
+                    WHERE monitor_id IN (${placeholders})
+                ) AS ranked
+                WHERE rn = 1
+            `, monitorIDs);
+
+            const latestByMonitor = new Map();
+            for (const heartbeat of latestHeartbeats) {
+                latestByMonitor.set(heartbeat.monitor_id, heartbeat);
+            }
+
+            for (const monitor of publicMonitors) {
+                const heartbeat = latestByMonitor.get(monitor.id);
                 if (heartbeat) {
                     heartbeats.push({
                         ...monitor,
@@ -282,8 +315,13 @@ class StatusPage extends BeanModel {
             statusPage.id
         ]);
 
-        for (let groupBean of list) {
-            let monitorGroup = await groupBean.toPublicJSON(showTags, config?.showCertificateExpiry);
+        // Preload monitor lists, tags and certificate expiry in batch across all groups
+        const monitorLists = await Promise.all(list.map(groupBean => groupBean.getMonitorList()));
+        const allMonitors = monitorLists.flat();
+        const preloadData = await Monitor.preparePublicPreloadData(allMonitors, showTags, config?.showCertificateExpiry);
+
+        for (let i = 0; i < list.length; i++) {
+            let monitorGroup = await list[i].toPublicJSON(showTags, config?.showCertificateExpiry, preloadData, monitorLists[i]);
             publicGroupList.push(monitorGroup);
         }
 

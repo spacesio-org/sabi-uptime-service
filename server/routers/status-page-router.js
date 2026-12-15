@@ -107,13 +107,12 @@ router.get("/api/status-page/heartbeat/:slug", cache("1 minutes"), async (reques
                 heartbeatList[monitorID] = list.slice().reverse();
             }
 
-            const uniqueMonitorIDs = [ ...new Set(monitorIDList) ];
-            const uptimeEntries = await Promise.all(uniqueMonitorIDs.map(async (monitorID) => {
+            // Sequential on purpose: getUptimeCalculator() registers a calculator before its init()
+            // finishes, so parallel first-time loads would widen that window. Active monitors are
+            // already in memory, so this loop normally issues no queries.
+            for (const monitorID of new Set(monitorIDList)) {
                 const uptimeCalculator = await UptimeCalculator.getUptimeCalculator(monitorID);
-                return [ `${monitorID}_24`, uptimeCalculator.get24Hour().uptime ];
-            }));
-            for (const [ key, value ] of uptimeEntries) {
-                uptimeList[key] = value;
+                uptimeList[`${monitorID}_24`] = uptimeCalculator.get24Hour().uptime;
             }
         }
 

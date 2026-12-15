@@ -914,3 +914,62 @@ test("Notification apply-to-every-monitor and Proxy apply-to-every-monitor keep 
     const proxyIDs = await R.getAll("SELECT id, proxy_id FROM monitor WHERE id IN (?, ?, ?, ?) ORDER BY id", [ a, b, c, other ]);
     assert.deepStrictEqual(proxyIDs.map(row => row.proxy_id), [ bean.id, bean.id, bean.id, null ]);
 });
+
+test("sendNotification: a failing preload is logged and does not abort the heartbeat", async () => {
+    const id = await insertMonitor({ name: "notify-fail" });
+    const [ n ] = await R.knex("notification").insert({ name: "n-fail",
+        config: "{}",
+        active: 1,
+        user_id: 1,
+        is_default: 0 });
+    await R.knex("monitor_notification").insert({ monitor_id: id,
+        notification_id: n });
+    const monitor = await R.findOne("monitor", " id = ? ", [ id ]);
+    const bean = R.dispense("heartbeat");
+    bean.status = DOWN;
+    bean.msg = "down";
+    bean.time = t(0);
+
+    const originalPreload = Monitor.preparePreloadData;
+    const originalSend = Notification.send;
+    let sends = 0;
+    Monitor.preparePreloadData = async () => {
+        throw new Error("SQLITE_BUSY");
+    };
+    Notification.send = async () => {
+        sends++;
+    };
+    try {
+        await Monitor.sendNotification(false, monitor, bean);
+        assert.strictEqual(sends, 0);
+    } finally {
+        Monitor.preparePreloadData = originalPreload;
+        Notification.send = originalSend;
+    }
+});
+
+test("preparePublicPreloadData chunks large ID lists and picks the lowest-id TLS row", async () => {
+    const ids = [];
+    for (let i = 0; i < 600; i++) {
+        ids.push(1000000 + i);
+    }
+    const real = await insertMonitor({ name: "chunk-tls" });
+    ids.push(real);
+    await R.knex("monitor_tls_info").insert([
+        { monitor_id: real,
+            info_json: JSON.stringify({ valid: true,
+                certInfo: { daysRemaining: 3 } }) },
+        { monitor_id: real,
+            info_json: JSON.stringify({ valid: true,
+                certInfo: { daysRemaining: 99 } }) },
+    ]);
+    let preload;
+    const counts = await countCalls([ "getAll" ], async () => {
+        preload = await Monitor.preparePublicPreloadData(ids.map(id => ({ id })), true, true);
+    });
+    assert.strictEqual(counts.getAll, 4, "2 chunks x (tags + tls)");
+    assert.strictEqual(preload.tags.size, 601);
+    const bean = R.convertToBean("monitor", { id: real });
+    assert.deepStrictEqual(preload.certExpiry.get(real), await bean.getCertExpiry(real));
+    assert.strictEqual(preload.certExpiry.get(real).certExpiryDaysRemaining, 3);
+});

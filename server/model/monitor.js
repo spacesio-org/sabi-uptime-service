@@ -1413,13 +1413,26 @@ class Monitor extends BeanModel {
             }
 
             // Preload once per notification batch instead of on every provider iteration
-            const monitorData = [{ id: monitor.id,
-                active: monitor.active,
-                name: monitor.name
-            }];
-            const preloadData = await Monitor.preparePreloadData(monitorData);
-            const timezone = await UptimeKumaServer.getInstance().getTimezone();
-            const timezoneOffset = UptimeKumaServer.getInstance().getTimezoneOffset();
+            let preloadData;
+            let timezone;
+            let timezoneOffset;
+            try {
+                const monitorData = [{ id: monitor.id,
+                    active: monitor.active,
+                    name: monitor.name
+                }];
+                preloadData = await Monitor.preparePreloadData(monitorData);
+                timezone = await UptimeKumaServer.getInstance().getTimezone();
+                timezoneOffset = UptimeKumaServer.getInstance().getTimezoneOffset();
+            } catch (e) {
+                // Same outcome as when this ran inside the per-provider try/catch:
+                // every provider is logged as failed and the heartbeat itself carries on
+                for (let notification of notificationList) {
+                    log.error("monitor", "Cannot send notification to " + notification.name);
+                    log.error("monitor", e);
+                }
+                return;
+            }
 
             for (let notification of notificationList) {
                 try {
@@ -1739,26 +1752,35 @@ class Monitor extends BeanModel {
             };
         }
 
-        const placeholders = monitorIDs.map(() => "?").join(",");
+        // Chunked to stay below bound-parameter limits on large status pages
+        const tagRows = [];
+        const tlsInfoRows = [];
+        for (let i = 0; i < monitorIDs.length; i += 500) {
+            const chunk = monitorIDs.slice(i, i + 500);
+            const placeholders = chunk.map(() => "?").join(",");
 
-        const [ tagRows, tlsInfoRows ] = await Promise.all([
-            showTags
-                ? R.getAll(`
-                    SELECT mt.*, tag.name, tag.color
-                    FROM monitor_tag mt
-                    JOIN tag ON mt.tag_id = tag.id
-                    WHERE mt.monitor_id IN (${placeholders})
-                    ORDER BY tag.name
-                `, monitorIDs)
-                : Promise.resolve(null),
-            certExpiry
-                ? R.getAll(`
-                    SELECT monitor_id, info_json
-                    FROM monitor_tls_info
-                    WHERE monitor_id IN (${placeholders})
-                `, monitorIDs)
-                : Promise.resolve(null),
-        ]);
+            const [ chunkTagRows, chunkTlsInfoRows ] = await Promise.all([
+                showTags
+                    ? R.getAll(`
+                        SELECT mt.*, tag.name, tag.color
+                        FROM monitor_tag mt
+                        JOIN tag ON mt.tag_id = tag.id
+                        WHERE mt.monitor_id IN (${placeholders})
+                        ORDER BY tag.name
+                    `, chunk)
+                    : Promise.resolve([]),
+                certExpiry
+                    ? R.getAll(`
+                        SELECT monitor_id, info_json
+                        FROM monitor_tls_info
+                        WHERE monitor_id IN (${placeholders})
+                        ORDER BY id ASC
+                    `, chunk)
+                    : Promise.resolve([]),
+            ]);
+            tagRows.push(...chunkTagRows);
+            tlsInfoRows.push(...chunkTlsInfoRows);
+        }
 
         if (showTags) {
             for (const monitorID of monitorIDs) {

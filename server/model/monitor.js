@@ -1600,7 +1600,7 @@ class Monitor extends BeanModel {
         const row = await R.getRow(`
             SELECT ${PREVIOUS_HEARTBEAT_COLUMNS} FROM heartbeat
             WHERE monitor_id = ?
-            ORDER BY time DESC
+            ORDER BY time DESC, id DESC
             LIMIT 1
         `, [
             monitorID
@@ -1836,10 +1836,14 @@ class Monitor extends BeanModel {
         const expanded = new Set();
         while (level.length > 0) {
             level.forEach(id => expanded.add(id));
-            const children = await R.getAll(`
-                SELECT id, name, parent, active FROM monitor
-                WHERE parent IN (${level.map(() => "?").join(",")})
-            `, level);
+            const children = [];
+            for (let i = 0; i < level.length; i += 500) {
+                const chunk = level.slice(i, i + 500);
+                children.push(...await R.getAll(`
+                    SELECT id, name, parent, active FROM monitor
+                    WHERE parent IN (${chunk.map(() => "?").join(",")})
+                `, chunk));
+            }
             const nextLevel = [];
             for (const child of children) {
                 if (!rows.has(child.id)) {
@@ -1887,7 +1891,7 @@ class Monitor extends BeanModel {
             // notifications, tags, monitor hierarchy (id/name/parent/active) and maintenance links.
             // For a single monitor (notifications, getMonitor, list update after an edit) only its own
             // ancestors and descendants are loaded instead of the whole monitor / monitor_maintenance tables.
-            const [ notifications, tags, [ allMonitors, maintenanceLinks ] ] = await Promise.all([
+            const [ notifications, tags, hierarchy ] = await Promise.all([
                 Monitor.getMonitorNotification(monitorIDs),
                 Monitor.getMonitorTag(monitorIDs),
                 monitorData.length > 1
@@ -1899,6 +1903,7 @@ class Monitor extends BeanModel {
                     ])
                     : Monitor.loadHierarchyAround(monitorData[0].id, hasMaintenance),
             ]);
+            const [ allMonitors, maintenanceLinks ] = hierarchy;
 
             // Build in-memory hierarchy maps once (replaces recursive getParent/getChildren queries)
             const monitorsByID = new Map();
@@ -1924,7 +1929,7 @@ class Monitor extends BeanModel {
 
             const getChildrenIDsFromMap = (monitorID) => {
                 const childrenIDs = [];
-                const visited = new Set();
+                const visited = new Set([ monitorID ]);
                 const walk = (id) => {
                     const childIDs = childrenMap.get(id) || [];
                     for (const childID of childIDs) {
@@ -1942,7 +1947,7 @@ class Monitor extends BeanModel {
 
             const getPathFromMap = (monitorID, name) => {
                 const path = [ name ];
-                const visited = new Set();
+                const visited = new Set([ monitorID ]);
                 let parent = parentOf(monitorID);
                 while (parent !== null && !visited.has(parent.id)) {
                     visited.add(parent.id);
@@ -1955,7 +1960,7 @@ class Monitor extends BeanModel {
             // Mirrors recursive isParentActive(): parent.active && parentActive, true when no parent
             const isParentActiveFromMap = (monitorID) => {
                 const chain = [];
-                const visited = new Set();
+                const visited = new Set([ monitorID ]);
                 let parent = parentOf(monitorID);
                 while (parent !== null && !visited.has(parent.id)) {
                     visited.add(parent.id);

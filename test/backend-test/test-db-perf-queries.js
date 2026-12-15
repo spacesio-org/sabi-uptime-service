@@ -1024,12 +1024,21 @@ test("preparePreloadData for one monitor terminates on a parent cycle and matche
     await R.knex("monitor").where("id", a).update({ parent: b }); // a <-> b cycle
     const monitors = await R.getAll("SELECT id, active, name FROM monitor WHERE id IN (?, ?, ?) ORDER BY id", [ a, b, c ]);
 
-    const batched = await Monitor.preparePreloadData(monitors);
-    for (const m of monitors) {
-        const single = await Monitor.preparePreloadData([ m ]);
-        for (const key of [ "maintenanceStatus", "activeStatus", "forceInactive", "paths" ]) {
-            assert.deepStrictEqual(single[key].get(m.id), batched[key].get(m.id), `${key} ${m.name}`);
+    try {
+        const batched = await Monitor.preparePreloadData(monitors);
+        // A monitor is never its own child / ancestor
+        assert.deepStrictEqual(batched.paths.get(a), [ "cycle-b", "cycle-a" ]);
+        assert.deepStrictEqual(batched.childrenIDs.get(a).slice().sort(), [ b, c ].sort());
+        assert.deepStrictEqual(batched.paths.get(c), [ "cycle-a", "cycle-b", "cycle-c" ]);
+        for (const m of monitors) {
+            const single = await Monitor.preparePreloadData([ m ]);
+            for (const key of [ "maintenanceStatus", "activeStatus", "forceInactive", "paths" ]) {
+                assert.deepStrictEqual(single[key].get(m.id), batched[key].get(m.id), `${key} ${m.name}`);
+            }
+            assert.deepStrictEqual(single.childrenIDs.get(m.id).slice().sort(), batched.childrenIDs.get(m.id).slice().sort());
         }
-        assert.deepStrictEqual(single.childrenIDs.get(m.id).slice().sort(), batched.childrenIDs.get(m.id).slice().sort());
+    } finally {
+        // Do not leave a cycle behind for the recursive helpers used by other tests
+        await R.knex("monitor").whereIn("id", [ a, b, c ]).update({ parent: null });
     }
 });

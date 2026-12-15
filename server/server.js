@@ -1720,7 +1720,11 @@ async function afterLogin(socket, user) {
     // Heartbeat history and certificate info of all monitors are loaded in batch
     // instead of one heartbeat query and one monitor_tls_info query per monitor
     const monitorIDList = Object.keys(monitorList);
-    const heartbeatListPromise = sendHeartbeatListBatch(socket, monitorIDList);
+    // Handled right away so a failure while the cert preload is awaited is not an unhandled rejection
+    let heartbeatListError = null;
+    const heartbeatListPromise = sendHeartbeatListBatch(socket, monitorIDList).catch((e) => {
+        heartbeatListError = e;
+    });
 
     // On failure fall back to the per-monitor certificate query (certInfoMap = null)
     let certInfoMap = null;
@@ -1736,6 +1740,9 @@ async function afterLogin(socket, user) {
     }
 
     await Promise.all(monitorPromises);
+    if (heartbeatListError) {
+        throw heartbeatListError;
+    }
 
     // Set server timezone from client browser if not set
     // It should be run once only

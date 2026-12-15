@@ -50,7 +50,7 @@ async function sendHeartbeatList(socket, monitorID, toUser = false, overwrite = 
     let list = await R.getAll(`
         SELECT * FROM heartbeat
         WHERE monitor_id = ?
-        ORDER BY time DESC
+        ORDER BY time DESC, id DESC
         LIMIT 100
     `, [
         monitorID,

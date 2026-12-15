@@ -974,3 +974,41 @@ test("updateTlsInfo: a late write from the replaced monitor instance is correcte
     const stored = await R.getCol("SELECT info_json FROM monitor_tls_info WHERE monitor_id = ? ORDER BY id", [ id ]);
     assert.deepStrictEqual(stored, [ JSON.stringify(certFor("new-url")) ]);
 });
+
+test("preparePreloadData for one monitor matches the batched result without reading the whole monitor table", async () => {
+    const g = await insertMonitor({ name: "single-G",
+        type: "group",
+        active: 0 });
+    const child = await insertMonitor({ name: "single-child",
+        type: "group",
+        parent: g });
+    const leaf = await insertMonitor({ name: "single-leaf",
+        parent: child });
+    const monitors = await R.getAll("SELECT id, active, name FROM monitor WHERE id IN (?, ?, ?) ORDER BY id", [ g, child, leaf ]);
+
+    await R.knex("maintenance").insert({ id: 78,
+        title: "mw2",
+        description: "",
+        user_id: 1,
+        strategy: "manual",
+        active: 1 });
+    await R.knex("monitor_maintenance").insert({ monitor_id: g,
+        maintenance_id: 78 });
+    fakeServer.maintenanceList = { 78: { isUnderMaintenance: async () => true } };
+    try {
+        const batched = await Monitor.preparePreloadData(monitors);
+        for (const m of monitors) {
+            let single;
+            const counts = await countCalls([ "getAll" ], async () => {
+                single = await Monitor.preparePreloadData([ m ]);
+            }, /FROM monitor ORDER BY id|FROM monitor_maintenance"?\s*$/);
+            assert.strictEqual(counts.getAll, 0, "no full-table hierarchy / maintenance read");
+            for (const key of [ "maintenanceStatus", "activeStatus", "forceInactive", "paths", "notifications", "tags" ]) {
+                assert.deepStrictEqual(single[key].get(m.id), batched[key].get(m.id), `${key} ${m.name}`);
+            }
+            assert.deepStrictEqual(single.childrenIDs.get(m.id).slice().sort(), batched.childrenIDs.get(m.id).slice().sort());
+        }
+    } finally {
+        fakeServer.maintenanceList = {};
+    }
+});

@@ -78,12 +78,17 @@ async function sendHeartbeatListBatch(socket, monitorIDList) {
         return;
     }
 
-    // All columns: the rows are sent to the client as-is
-    const latestRows = await Heartbeat.getLatestRowsByMonitor(monitorIDList, 100);
+    // All columns: the rows are sent to the client as-is.
+    // Emitted chunk by chunk so the first monitors' history does not wait for the last chunk.
+    const CHUNK_SIZE = 200;
+    for (let i = 0; i < monitorIDList.length; i += CHUNK_SIZE) {
+        const chunk = monitorIDList.slice(i, i + CHUNK_SIZE);
+        const latestRows = await Heartbeat.getLatestRowsByMonitor(chunk, 100);
 
-    for (const monitorID of monitorIDList) {
-        const result = (latestRows.get(Number(monitorID)) || []).slice().reverse();
-        socket.emit("heartbeatList", monitorID, result, false);
+        for (const monitorID of chunk) {
+            const result = (latestRows.get(Number(monitorID)) || []).slice().reverse();
+            socket.emit("heartbeatList", monitorID, result, false);
+        }
     }
 }
 

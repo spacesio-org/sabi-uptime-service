@@ -132,7 +132,7 @@ const twoFAVerifyOptions = {
 const testMode = !!args["test"] || false;
 
 // Must be after io instantiation
-const { sendNotificationList, sendHeartbeatList, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
+const { sendNotificationList, sendHeartbeatList, sendHeartbeatListBatch, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
 const { statusPageSocketHandler } = require("./socket-handlers/status-page-socket-handler");
 const { databaseSocketHandler } = require("./socket-handlers/database-socket-handler");
 const { remoteBrowserSocketHandler } = require("./socket-handlers/remote-browser-socket-handler");
@@ -1717,10 +1717,16 @@ async function afterLogin(socket, user) {
 
     await StatusPage.sendStatusPageList(io, socket);
 
-    const monitorPromises = [];
-    for (let monitorID in monitorList) {
-        monitorPromises.push(sendHeartbeatList(socket, monitorID));
-        monitorPromises.push(Monitor.sendStats(io, monitorID, user.id));
+    // Heartbeat history and certificate info of all monitors are loaded in batch
+    // instead of one heartbeat query and one monitor_tls_info query per monitor
+    const monitorIDList = Object.keys(monitorList);
+    const certInfoMap = await Monitor.getTlsInfoJSONMap(monitorIDList);
+
+    const monitorPromises = [
+        sendHeartbeatListBatch(socket, monitorIDList),
+    ];
+    for (let monitorID of monitorIDList) {
+        monitorPromises.push(Monitor.sendStats(io, monitorID, user.id, certInfoMap));
     }
 
     await Promise.all(monitorPromises);

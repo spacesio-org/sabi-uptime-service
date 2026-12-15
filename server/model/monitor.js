@@ -32,6 +32,20 @@ const http = require("http");
 const rootCertificates = rootCertificatesFingerprints();
 
 /**
+ * Columns of a previous heartbeat that its readers consume: the beat loop and the push route
+ * (status, retries, down_count, time), and the status / response badges (status, ping).
+ * `msg` (unbounded text), `important`, `duration` and `end_time` are never read from a previous beat.
+ */
+const PREVIOUS_HEARTBEAT_COLUMNS = "id, monitor_id, status, time, ping, retries, down_count";
+
+/**
+ * monitor_tls_info bean per running Monitor instance (see updateTlsInfo).
+ * Kept outside the bean because assigning a bean to a bean property makes redbean treat it as a relation.
+ * @type {WeakMap<Monitor, Bean>}
+ */
+const tlsInfoBeanCache = new WeakMap();
+
+/**
  * status:
  *      0 = DOWN
  *      1 = UP
@@ -379,9 +393,7 @@ class Monitor extends BeanModel {
             let tlsInfo = undefined;
 
             if (!previousBeat || this.type === "push") {
-                previousBeat = await R.findOne("heartbeat", " monitor_id = ? ORDER BY time DESC", [
-                    this.id,
-                ]);
+                previousBeat = await Monitor.getLatestHeartbeatByTime(this.id);
                 if (previousBeat) {
                     retries = previousBeat.retries;
                 }
@@ -1156,9 +1168,14 @@ class Monitor extends BeanModel {
      * @returns {Promise<object>} Updated certificate
      */
     async updateTlsInfo(checkCertificateResult) {
-        let tlsInfoBean = await R.findOne("monitor_tls_info", "monitor_id = ?", [
-            this.id,
-        ]);
+        // This running monitor instance is the only writer of its monitor_tls_info row, so after the first
+        // load the row is kept in memory instead of being re-read on every HTTPS heartbeat.
+        let tlsInfoBean = tlsInfoBeanCache.get(this);
+        if (!tlsInfoBean) {
+            tlsInfoBean = await R.findOne("monitor_tls_info", "monitor_id = ?", [
+                this.id,
+            ]);
+        }
 
         if (tlsInfoBean == null) {
             tlsInfoBean = R.dispense("monitor_tls_info");
@@ -1192,8 +1209,15 @@ class Monitor extends BeanModel {
         const infoJson = JSON.stringify(checkCertificateResult);
         if (tlsInfoBean.info_json !== infoJson) {
             tlsInfoBean.info_json = infoJson;
-            await R.store(tlsInfoBean);
+            try {
+                await R.store(tlsInfoBean);
+            } catch (e) {
+                // The in-memory row may now differ from the database: reload it next time
+                tlsInfoBeanCache.delete(this);
+                throw e;
+            }
         }
+        tlsInfoBeanCache.set(this, tlsInfoBean);
 
         return checkCertificateResult;
     }
@@ -1215,9 +1239,11 @@ class Monitor extends BeanModel {
      * @param {Server} io Socket server instance
      * @param {number} monitorID ID of monitor to send
      * @param {number} userID ID of user to send to
+     * @param {Map<number, string|null>|null} certInfoMap Preloaded monitor_tls_info.info_json per monitor
+     * (see getTlsInfoJSONMap); when null the certificate info is queried
      * @returns {void}
      */
-    static async sendStats(io, monitorID, userID) {
+    static async sendStats(io, monitorID, userID, certInfoMap = null) {
         const hasClients = getTotalClientInRoom(io, userID) > 0;
         let uptimeCalculator = await UptimeCalculator.getUptimeCalculator(monitorID);
 
@@ -1238,7 +1264,7 @@ class Monitor extends BeanModel {
             io.to(userID).emit("uptime", monitorID, "1y", data1y.uptime);
 
             // Send Cert Info
-            await Monitor.sendCertInfo(io, monitorID, userID);
+            await Monitor.sendCertInfo(io, monitorID, userID, certInfoMap);
         } else {
             log.debug("monitor", "No clients in the room, no need to send stats");
         }
@@ -1249,15 +1275,54 @@ class Monitor extends BeanModel {
      * @param {Server} io Socket server instance
      * @param {number} monitorID ID of monitor to send
      * @param {number} userID ID of user to send to
+     * @param {Map<number, string|null>|null} certInfoMap Preloaded monitor_tls_info.info_json per monitor
+     * (see getTlsInfoJSONMap); when null the certificate info is queried
      * @returns {void}
      */
-    static async sendCertInfo(io, monitorID, userID) {
+    static async sendCertInfo(io, monitorID, userID, certInfoMap = null) {
+        if (certInfoMap) {
+            if (certInfoMap.has(Number(monitorID))) {
+                io.to(userID).emit("certInfo", monitorID, certInfoMap.get(Number(monitorID)));
+            }
+            return;
+        }
+
         let tlsInfo = await R.findOne("monitor_tls_info", "monitor_id = ?", [
             monitorID,
         ]);
         if (tlsInfo != null) {
             io.to(userID).emit("certInfo", monitorID, tlsInfo.info_json);
         }
+    }
+
+    /**
+     * Load monitor_tls_info.info_json of several monitors at once (chunked IN lists).
+     * For a monitor with several rows the lowest id wins, like the unordered findOne in sendCertInfo
+     * (rowid / primary-key scan order).
+     * @param {Array<number|string>} monitorIDList Monitor IDs (duplicates and numeric strings are fine)
+     * @returns {Promise<Map<number, string|null>>} info_json per numeric monitor ID; monitors without a row are absent
+     */
+    static async getTlsInfoJSONMap(monitorIDList) {
+        const result = new Map();
+        const uniqueIDs = [ ...new Set(monitorIDList.map(Number)) ].filter(id => Number.isInteger(id));
+
+        for (let i = 0; i < uniqueIDs.length; i += 500) {
+            const chunk = uniqueIDs.slice(i, i + 500);
+            const placeholders = chunk.map(() => "?").join(",");
+            const rows = await R.getAll(`
+                SELECT monitor_id, info_json FROM monitor_tls_info
+                WHERE monitor_id IN (${placeholders})
+                ORDER BY id ASC
+            `, chunk);
+            for (const row of rows) {
+                const monitorID = Number(row.monitor_id);
+                if (!result.has(monitorID)) {
+                    result.set(monitorID, row.info_json);
+                }
+            }
+        }
+
+        return result;
     }
 
     /**
@@ -1384,7 +1449,8 @@ class Monitor extends BeanModel {
      * @returns {Promise<LooseObject<any>[]>} List of notifications
      */
     static async getNotificationList(monitor) {
-        let notificationList = await R.getAll("SELECT notification.* FROM notification, monitor_notification WHERE monitor_id = ? AND monitor_notification.notification_id = notification.id ", [
+        // Callers only read name (logging) and config (provider settings)
+        let notificationList = await R.getAll("SELECT notification.id, notification.name, notification.config FROM notification, monitor_notification WHERE monitor_id = ? AND monitor_notification.notification_id = notification.id ", [
             monitor.id,
         ]);
         return notificationList;
@@ -1413,6 +1479,16 @@ class Monitor extends BeanModel {
             }
 
             if (Array.isArray(notifyDays)) {
+                // Certificate notification history of this monitor, loaded once (on first need) instead of
+                // once per target-days / certificate-in-chain combination on every HTTPS heartbeat
+                let sentHistory = null;
+                const getSentHistory = async () => {
+                    if (sentHistory === null) {
+                        sentHistory = await this.getCertNotificationSentDays();
+                    }
+                    return sentHistory;
+                };
+
                 for (const targetDays of notifyDays) {
                     let certInfo = tlsInfoObject.certInfo;
                     while (certInfo) {
@@ -1424,7 +1500,7 @@ class Monitor extends BeanModel {
                             log.debug("monitor", `No need to send cert notification for ${certInfo.certType} certificate "${subjectCN}" (${certInfo.daysRemaining} days valid) on ${targetDays} deadline.`);
                         } else {
                             log.debug("monitor", `call sendCertNotificationByTargetDays for ${targetDays} deadline on certificate ${subjectCN}.`);
-                            await this.sendCertNotificationByTargetDays(subjectCN, certInfo.certType, certInfo.daysRemaining, targetDays, notificationList);
+                            await this.sendCertNotificationByTargetDays(subjectCN, certInfo.certType, certInfo.daysRemaining, targetDays, notificationList, await getSentHistory());
                         }
                         certInfo = certInfo.issuerCertificate;
                     }
@@ -1441,18 +1517,26 @@ class Monitor extends BeanModel {
      * @param {number} daysRemaining Number of days remaining on certificate
      * @param {number} targetDays Number of days to alert after
      * @param {LooseObject<any>[]} notificationList List of notification providers
+     * @param {number[]|null} sentDays Preloaded `days` of this monitor's certificate notification history
+     * (see getCertNotificationSentDays); kept up to date by this method. Queried when null.
      * @returns {Promise<void>}
      */
-    async sendCertNotificationByTargetDays(certCN, certType, daysRemaining, targetDays, notificationList) {
+    async sendCertNotificationByTargetDays(certCN, certType, daysRemaining, targetDays, notificationList, sentDays = null) {
 
-        let row = await R.getRow("SELECT id FROM notification_sent_history WHERE type = ? AND monitor_id = ? AND days <= ?", [
-            "certificate",
-            this.id,
-            targetDays,
-        ]);
+        let alreadySent;
+        if (sentDays) {
+            // Same check as `SELECT id ... WHERE type = 'certificate' AND monitor_id = ? AND days <= ?`
+            alreadySent = sentDays.some(days => days <= targetDays);
+        } else {
+            alreadySent = !!await R.getRow("SELECT id FROM notification_sent_history WHERE type = ? AND monitor_id = ? AND days <= ?", [
+                "certificate",
+                this.id,
+                targetDays,
+            ]);
+        }
 
         // Sent already, no need to send again
-        if (row) {
+        if (alreadySent) {
             log.debug("monitor", "Sent already, no need to send again");
             return;
         }
@@ -1477,7 +1561,21 @@ class Monitor extends BeanModel {
                 this.id,
                 targetDays,
             ]);
+            if (sentDays) {
+                sentDays.push(targetDays);
+            }
         }
+    }
+
+    /**
+     * Get the `days` of every certificate notification already sent for this monitor
+     * @returns {Promise<number[]>} Days thresholds in notification_sent_history
+     */
+    async getCertNotificationSentDays() {
+        return await R.getCol("SELECT days FROM notification_sent_history WHERE type = ? AND monitor_id = ?", [
+            "certificate",
+            this.id,
+        ]);
     }
 
     /**
@@ -1486,9 +1584,32 @@ class Monitor extends BeanModel {
      * @returns {Promise<LooseObject<any>>} Previous heartbeat
      */
     static async getPreviousHeartbeat(monitorID) {
-        return await R.findOne("heartbeat", " id = (select MAX(id) from heartbeat where monitor_id = ?)", [
+        const row = await R.getRow(`
+            SELECT ${PREVIOUS_HEARTBEAT_COLUMNS} FROM heartbeat
+            WHERE id = (SELECT MAX(id) FROM heartbeat WHERE monitor_id = ?)
+        `, [
             monitorID
         ]);
+        return row ? R.convertToBean("heartbeat", row) : null;
+    }
+
+    /**
+     * Get the newest heartbeat of a monitor by time (the beat loop's previous beat).
+     * Same row as `R.findOne("heartbeat", " monitor_id = ? ORDER BY time DESC")`, but only the columns
+     * the beat loop reads (see PREVIOUS_HEARTBEAT_COLUMNS), so `msg` is not loaded on every push-monitor tick.
+     * @param {number} monitorID ID of monitor
+     * @returns {Promise<Bean|null>} Heartbeat bean (partial) or null if the monitor has no heartbeat
+     */
+    static async getLatestHeartbeatByTime(monitorID) {
+        const row = await R.getRow(`
+            SELECT ${PREVIOUS_HEARTBEAT_COLUMNS} FROM heartbeat
+            WHERE monitor_id = ?
+            ORDER BY time DESC
+            LIMIT 1
+        `, [
+            monitorID
+        ]);
+        return row ? R.convertToBean("heartbeat", row) : null;
     }
 
     /**

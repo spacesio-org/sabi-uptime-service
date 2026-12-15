@@ -1,7 +1,7 @@
-const { R } = require("redbean-node");
 const { UP, PENDING, DOWN } = require("../../src/util");
 const { MonitorType } = require("./monitor-type");
 const Monitor = require("../model/monitor");
+const Heartbeat = require("../model/heartbeat");
 
 class GroupMonitorType extends MonitorType {
     name = "group";
@@ -20,19 +20,14 @@ class GroupMonitorType extends MonitorType {
             const activeChildIDs = children.filter(child => child.active).map(child => child.id);
             const lastBeatStatusByMonitor = new Map();
             if (activeChildIDs.length > 0) {
-                const placeholders = activeChildIDs.map(() => "?").join(",");
-                const lastBeats = await R.getAll(`
-                    SELECT h.monitor_id, h.status
-                    FROM heartbeat h
-                    JOIN (
-                        SELECT MAX(id) AS id
-                        FROM heartbeat
-                        WHERE monitor_id IN (${placeholders})
-                        GROUP BY monitor_id
-                    ) latest ON h.id = latest.id
-                `, activeChildIDs);
-                for (const lastBeat of lastBeats) {
-                    lastBeatStatusByMonitor.set(lastBeat.monitor_id, lastBeat.status);
+                // Newest heartbeat by id per child, same as Monitor.getPreviousHeartbeat() (MAX(id)),
+                // bounded per child instead of grouping over each child's whole history
+                const latestRows = await Heartbeat.getLatestRowsByMonitor(activeChildIDs, 1, {
+                    columns: [ "status" ],
+                    orderBy: "id",
+                });
+                for (const [ monitorID, rows ] of latestRows) {
+                    lastBeatStatusByMonitor.set(monitorID, rows[0].status);
                 }
             }
 
@@ -44,10 +39,10 @@ class GroupMonitorType extends MonitorType {
 
                 // Only change state if the monitor is in worse conditions then the ones before
                 // lastBeat.status could be null
-                if (!lastBeatStatusByMonitor.has(child.id)) {
+                if (!lastBeatStatusByMonitor.has(Number(child.id))) {
                     heartbeat.status = PENDING;
                 } else {
-                    const lastBeatStatus = lastBeatStatusByMonitor.get(child.id);
+                    const lastBeatStatus = lastBeatStatusByMonitor.get(Number(child.id));
                     if (heartbeat.status === UP && (lastBeatStatus === PENDING || lastBeatStatus === DOWN)) {
                         heartbeat.status = lastBeatStatus;
                     } else if (heartbeat.status === PENDING && lastBeatStatus === DOWN) {

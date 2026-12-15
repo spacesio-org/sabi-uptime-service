@@ -9,6 +9,7 @@ const io = server.io;
 const { setting } = require("./util-server");
 const checkVersion = require("./check-version");
 const Database = require("./database");
+const Heartbeat = require("./model/heartbeat");
 
 /**
  * Send list of notification providers to client
@@ -61,6 +62,28 @@ async function sendHeartbeatList(socket, monitorID, toUser = false, overwrite = 
         io.to(socket.userID).emit("heartbeatList", monitorID, result, overwrite);
     } else {
         socket.emit("heartbeatList", monitorID, result, overwrite);
+    }
+}
+
+/**
+ * Send the heartbeat history of several monitors to the current browser.
+ * Emits exactly what sendHeartbeatList(socket, monitorID) emits for each monitor (same rows, same order),
+ * but loads them in one bounded round trip per chunk of monitors instead of one query per monitor.
+ * @param {Socket} socket Socket.io instance
+ * @param {Array<number|string>} monitorIDList IDs of monitors to send heartbeat history for
+ * @returns {Promise<void>}
+ */
+async function sendHeartbeatListBatch(socket, monitorIDList) {
+    if (monitorIDList.length === 0) {
+        return;
+    }
+
+    // All columns: the rows are sent to the client as-is
+    const latestRows = await Heartbeat.getLatestRowsByMonitor(monitorIDList, 100);
+
+    for (const monitorID of monitorIDList) {
+        const result = (latestRows.get(Number(monitorID)) || []).slice().reverse();
+        socket.emit("heartbeatList", monitorID, result, false);
     }
 }
 
@@ -243,6 +266,7 @@ module.exports = {
     sendNotificationList,
     sendImportantHeartbeatList,
     sendHeartbeatList,
+    sendHeartbeatListBatch,
     sendProxyList,
     sendAPIKeyList,
     sendInfo,

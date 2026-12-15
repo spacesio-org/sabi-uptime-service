@@ -185,15 +185,12 @@ class Proxy {
  * @returns {Promise<void>}
  */
 async function applyProxyEveryMonitor(proxyID, userID) {
-    // Find all monitors with id and proxy id
-    const monitors = await R.getAll("SELECT id, proxy_id FROM monitor WHERE user_id = ?", [ userID ]);
-
-    // Update proxy id not match with given proxy id
-    for (const monitor of monitors) {
-        if (monitor.proxy_id !== proxyID) {
-            await R.exec("UPDATE monitor SET proxy_id = ? WHERE id = ?", [ proxyID, monitor.id ]);
-        }
-    }
+    // Update proxy id not match with given proxy id, in one statement instead of one UPDATE per monitor
+    await R.exec("UPDATE monitor SET proxy_id = ? WHERE user_id = ? AND (proxy_id IS NULL OR proxy_id <> ?)", [
+        proxyID,
+        userID,
+        proxyID,
+    ]);
 }
 
 module.exports = {

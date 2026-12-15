@@ -2,6 +2,7 @@ let express = require("express");
 const apicache = require("../modules/apicache");
 const { UptimeKumaServer } = require("../uptime-kuma-server");
 const StatusPage = require("../model/status_page");
+const Heartbeat = require("../model/heartbeat");
 const { allowDevAllOrigin, sendHttpError } = require("../util-server");
 const { R } = require("redbean-node");
 const { badgeConstants } = require("../../src/util");
@@ -85,36 +86,24 @@ router.get("/api/status-page/heartbeat/:slug", cache("1 minutes"), async (reques
         ]);
 
         if (monitorIDList.length > 0) {
-            const placeholders = monitorIDList.map(() => "?").join(",");
-
-            // Single query for the last 100 heartbeats of all public monitors (avoids N+1 and SELECT *)
-            const rows = await R.getAll(`
-                SELECT monitor_id, status, time, ping
-                FROM (
-                    SELECT monitor_id, status, time, ping,
-                        ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY time DESC) AS rn
-                    FROM heartbeat
-                    WHERE monitor_id IN (${placeholders})
-                ) AS ranked
-                WHERE rn <= 100
-                ORDER BY monitor_id ASC, time DESC
-            `, monitorIDList);
+            // Last 100 heartbeats of every public monitor in one round trip, bounded per monitor
+            // (avoids N+1 and SELECT *; same rows as `ORDER BY time DESC LIMIT 100` per monitor)
+            const latestRows = await Heartbeat.getLatestRowsByMonitor(monitorIDList, 100, {
+                columns: [ "status", "time", "ping" ],
+            });
 
             const rowsByMonitor = new Map();
-            for (const row of rows) {
-                if (!rowsByMonitor.has(row.monitor_id)) {
-                    rowsByMonitor.set(row.monitor_id, []);
-                }
-                rowsByMonitor.get(row.monitor_id).push({
+            for (const [ monitorID, rows ] of latestRows) {
+                rowsByMonitor.set(monitorID, rows.map(row => ({
                     status: row.status,
                     time: row.time,
                     msg: "",
                     ping: row.ping,
-                });
+                })));
             }
 
             for (const monitorID of monitorIDList) {
-                const list = rowsByMonitor.get(monitorID) || [];
+                const list = rowsByMonitor.get(Number(monitorID)) || [];
                 heartbeatList[monitorID] = list.slice().reverse();
             }
 
@@ -204,18 +193,11 @@ router.get("/api/status-page/:slug/badge", cache("5 minutes"), async (request, r
         let hasMaintenance = false;
 
         if (monitorIDList.length > 0) {
-            const placeholders = monitorIDList.map(() => "?").join(",");
-            // retrieve the latest heartbeat status of every monitor in a single query
-            const latestBeats = await R.getAll(`
-                SELECT monitor_id, status
-                FROM (
-                    SELECT monitor_id, status,
-                        ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY time DESC) AS rn
-                    FROM heartbeat
-                    WHERE monitor_id IN (${placeholders})
-                ) AS ranked
-                WHERE rn = 1
-            `, monitorIDList);
+            // retrieve the latest heartbeat status of every monitor in one round trip, bounded per monitor
+            const latestRows = await Heartbeat.getLatestRowsByMonitor(monitorIDList, 1, {
+                columns: [ "status" ],
+            });
+            const latestBeats = [ ...latestRows.values() ].map(rows => rows[0]);
 
             for (const beat of latestBeats) {
                 // handle status of beat

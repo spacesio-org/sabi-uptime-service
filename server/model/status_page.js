@@ -3,6 +3,7 @@ const { R } = require("redbean-node");
 const cheerio = require("cheerio");
 const { UptimeKumaServer } = require("../uptime-kuma-server");
 const Monitor = require("./monitor");
+const Heartbeat = require("./heartbeat");
 const jsesc = require("jsesc");
 const googleAnalytics = require("../google-analytics");
 const { marked } = require("marked");
@@ -243,28 +244,19 @@ class StatusPage extends BeanModel {
         }
 
         if (publicMonitors.length > 0) {
-            const monitorIDs = publicMonitors.map(monitor => monitor.id);
-            const placeholders = monitorIDs.map(() => "?").join(",");
-
-            // Latest heartbeat per monitor in a single query
-            const latestHeartbeats = await R.getAll(`
-                SELECT monitor_id, status, time
-                FROM (
-                    SELECT monitor_id, status, time,
-                        ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY time DESC) AS rn
-                    FROM heartbeat
-                    WHERE monitor_id IN (${placeholders})
-                ) AS ranked
-                WHERE rn = 1
-            `, monitorIDs);
+            // Latest heartbeat per monitor in one round trip, bounded per monitor
+            // (same row as `ORDER BY time DESC LIMIT 1` per monitor)
+            const latestRows = await Heartbeat.getLatestRowsByMonitor(publicMonitors.map(monitor => monitor.id), 1, {
+                columns: [ "status", "time" ],
+            });
 
             const latestByMonitor = new Map();
-            for (const heartbeat of latestHeartbeats) {
-                latestByMonitor.set(heartbeat.monitor_id, heartbeat);
+            for (const [ monitorID, rows ] of latestRows) {
+                latestByMonitor.set(monitorID, rows[0]);
             }
 
             for (const monitor of publicMonitors) {
-                const heartbeat = latestByMonitor.get(monitor.id);
+                const heartbeat = latestByMonitor.get(Number(monitor.id));
                 if (heartbeat) {
                     heartbeats.push({
                         ...monitor,

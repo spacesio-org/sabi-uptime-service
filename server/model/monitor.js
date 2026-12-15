@@ -1808,6 +1808,62 @@ class Monitor extends BeanModel {
     }
 
     /**
+     * Load the hierarchy rows around one monitor for preparePreloadData: the monitor itself, its ancestors
+     * and its descendants (id, name, parent, active), plus the maintenance links of the monitor and its
+     * ancestors. Walks are guarded with visited sets, so a parent cycle cannot loop forever.
+     * @param {number} monitorID Monitor ID
+     * @param {boolean} withMaintenance Load maintenance links (only needed when a maintenance is loaded)
+     * @returns {Promise<[object[], object[]]>} [ monitor rows, monitor_maintenance links ]
+     */
+    static async loadHierarchyAround(monitorID, withMaintenance) {
+        const rows = new Map();
+
+        // Ancestors, starting with the monitor itself
+        const ancestorIDs = [];
+        let nextID = monitorID;
+        while (nextID !== null && nextID !== undefined && !rows.has(nextID)) {
+            const row = await R.getRow("SELECT id, name, parent, active FROM monitor WHERE id = ?", [ nextID ]);
+            if (!row) {
+                break;
+            }
+            rows.set(row.id, row);
+            ancestorIDs.push(row.id);
+            nextID = row.parent;
+        }
+
+        // Descendants, one level per query
+        let level = rows.has(monitorID) ? [ monitorID ] : [];
+        const expanded = new Set();
+        while (level.length > 0) {
+            level.forEach(id => expanded.add(id));
+            const children = await R.getAll(`
+                SELECT id, name, parent, active FROM monitor
+                WHERE parent IN (${level.map(() => "?").join(",")})
+            `, level);
+            const nextLevel = [];
+            for (const child of children) {
+                if (!rows.has(child.id)) {
+                    rows.set(child.id, child);
+                }
+                if (!expanded.has(child.id) && !nextLevel.includes(child.id)) {
+                    nextLevel.push(child.id);
+                }
+            }
+            level = nextLevel;
+        }
+
+        let maintenanceLinks = [];
+        if (withMaintenance && ancestorIDs.length > 0) {
+            maintenanceLinks = await R.getAll(`
+                SELECT monitor_id, maintenance_id FROM monitor_maintenance
+                WHERE monitor_id IN (${ancestorIDs.map(() => "?").join(",")})
+            `, ancestorIDs);
+        }
+
+        return [ [ ...rows.values() ].sort((a, b) => a.id - b.id), maintenanceLinks ];
+    }
+
+    /**
      * prepare preloaded data for efficient access
      * @param {Array} monitorData IDs & active field of monitor to get
      * @returns {Promise<LooseObject<any>>} object
@@ -1827,21 +1883,21 @@ class Monitor extends BeanModel {
             const server = UptimeKumaServer.getInstance();
             const hasMaintenance = Object.keys(server.maintenanceList).length > 0;
 
-            // For a single monitor (notifications, getMonitor, list update after an edit) a few indexed
-            // parent/children lookups are cheaper than reading the whole hierarchy, so keep the per-monitor path.
-            const useHierarchyMap = monitorData.length > 1;
-
             // Batch all preload queries instead of issuing per-monitor queries:
-            // notifications, tags, full monitor hierarchy (id/name/parent/active) and maintenance links.
-            const [ notifications, tags, allMonitors, maintenanceLinks ] = await Promise.all([
+            // notifications, tags, monitor hierarchy (id/name/parent/active) and maintenance links.
+            // For a single monitor (notifications, getMonitor, list update after an edit) only its own
+            // ancestors and descendants are loaded instead of the whole monitor / monitor_maintenance tables.
+            const [ notifications, tags, [ allMonitors, maintenanceLinks ] ] = await Promise.all([
                 Monitor.getMonitorNotification(monitorIDs),
                 Monitor.getMonitorTag(monitorIDs),
-                useHierarchyMap
-                    ? R.getAll("SELECT id, name, parent, active FROM monitor ORDER BY id ASC")
-                    : Promise.resolve([]),
-                useHierarchyMap && hasMaintenance
-                    ? R.getAll("SELECT monitor_id, maintenance_id FROM monitor_maintenance")
-                    : Promise.resolve([]),
+                monitorData.length > 1
+                    ? Promise.all([
+                        R.getAll("SELECT id, name, parent, active FROM monitor ORDER BY id ASC"),
+                        hasMaintenance
+                            ? R.getAll("SELECT monitor_id, maintenance_id FROM monitor_maintenance")
+                            : Promise.resolve([]),
+                    ])
+                    : Monitor.loadHierarchyAround(monitorData[0].id, hasMaintenance),
             ]);
 
             // Build in-memory hierarchy maps once (replaces recursive getParent/getChildren queries)
@@ -1947,22 +2003,10 @@ class Monitor extends BeanModel {
                 return false;
             };
 
-            let maintenanceStatuses;
-            let childrenIDs;
-            let forceInactiveStatuses;
-            let paths;
-            if (useHierarchyMap) {
-                maintenanceStatuses = await Promise.all(monitorData.map(monitor => isUnderMaintenanceFromMap(monitor.id)));
-                childrenIDs = monitorData.map(monitor => getChildrenIDsFromMap(monitor.id));
-                forceInactiveStatuses = monitorData.map(monitor => isParentActiveFromMap(monitor.id));
-                paths = monitorData.map(monitor => getPathFromMap(monitor.id, monitor.name));
-            } else {
-                const [ monitor ] = monitorData;
-                maintenanceStatuses = [ await Monitor.isUnderMaintenance(monitor.id) ];
-                childrenIDs = [ await Monitor.getAllChildrenIDs(monitor.id) ];
-                forceInactiveStatuses = [ await Monitor.isParentActive(monitor.id) ];
-                paths = [ await Monitor.getAllPath(monitor.id, monitor.name) ];
-            }
+            const maintenanceStatuses = await Promise.all(monitorData.map(monitor => isUnderMaintenanceFromMap(monitor.id)));
+            const childrenIDs = monitorData.map(monitor => getChildrenIDsFromMap(monitor.id));
+            const forceInactiveStatuses = monitorData.map(monitor => isParentActiveFromMap(monitor.id));
+            const paths = monitorData.map(monitor => getPathFromMap(monitor.id, monitor.name));
             // Same as Monitor.isActive(): (active === 1) && isParentActive()
             const activeStatuses = monitorData.map((monitor, index) => (monitor.active === 1) && forceInactiveStatuses[index]);
 

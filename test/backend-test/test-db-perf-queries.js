@@ -172,7 +172,7 @@ test("Heartbeat.getLatestRowsByMonitor equals per-monitor ORDER BY ... LIMIT que
 
     // Projection keeps monitor_id + order column + requested columns
     const projected = await Heartbeat.getLatestRowsByMonitor([ m1 ], 2, { columns: [ "status", "ping" ] });
-    assert.deepStrictEqual(Object.keys(projected.get(m1)[0]).sort(), [ "monitor_id", "ping", "status", "time" ]);
+    assert.deepStrictEqual(Object.keys(projected.get(m1)[0]).sort(), [ "id", "monitor_id", "ping", "status", "time" ]);
 
     // orderBy id == MAX(id)
     const byID = await Heartbeat.getLatestRowsByMonitor([ m1, m2 ], 1, { columns: [ "status" ],
@@ -1010,5 +1010,26 @@ test("preparePreloadData for one monitor matches the batched result without read
         }
     } finally {
         fakeServer.maintenanceList = {};
+    }
+});
+
+test("preparePreloadData for one monitor terminates on a parent cycle and matches the batched result", async () => {
+    const a = await insertMonitor({ name: "cycle-a",
+        type: "group" });
+    const b = await insertMonitor({ name: "cycle-b",
+        type: "group",
+        parent: a });
+    const c = await insertMonitor({ name: "cycle-c",
+        parent: b });
+    await R.knex("monitor").where("id", a).update({ parent: b }); // a <-> b cycle
+    const monitors = await R.getAll("SELECT id, active, name FROM monitor WHERE id IN (?, ?, ?) ORDER BY id", [ a, b, c ]);
+
+    const batched = await Monitor.preparePreloadData(monitors);
+    for (const m of monitors) {
+        const single = await Monitor.preparePreloadData([ m ]);
+        for (const key of [ "maintenanceStatus", "activeStatus", "forceInactive", "paths" ]) {
+            assert.deepStrictEqual(single[key].get(m.id), batched[key].get(m.id), `${key} ${m.name}`);
+        }
+        assert.deepStrictEqual(single.childrenIDs.get(m.id).slice().sort(), batched.childrenIDs.get(m.id).slice().sort());
     }
 });

@@ -1720,11 +1720,17 @@ async function afterLogin(socket, user) {
     // Heartbeat history and certificate info of all monitors are loaded in batch
     // instead of one heartbeat query and one monitor_tls_info query per monitor
     const monitorIDList = Object.keys(monitorList);
-    const certInfoMap = await Monitor.getTlsInfoJSONMap(monitorIDList);
+    const heartbeatListPromise = sendHeartbeatListBatch(socket, monitorIDList);
 
-    const monitorPromises = [
-        sendHeartbeatListBatch(socket, monitorIDList),
-    ];
+    // On failure fall back to the per-monitor certificate query (certInfoMap = null)
+    let certInfoMap = null;
+    try {
+        certInfoMap = await Monitor.getTlsInfoJSONMap(monitorIDList);
+    } catch (e) {
+        log.error("server", "Cannot preload certificate info: " + e.message);
+    }
+
+    const monitorPromises = [ heartbeatListPromise ];
     for (let monitorID of monitorIDList) {
         monitorPromises.push(Monitor.sendStats(io, monitorID, user.id, certInfoMap));
     }

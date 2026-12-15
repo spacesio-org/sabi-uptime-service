@@ -31,10 +31,10 @@ class Heartbeat extends BeanModel {
      * @param {number} limit Max rows per monitor (positive integer)
      * @param {object} options Options
      * @param {string[]|null} options.columns Heartbeat columns to select, or null for all columns (`*`).
-     * `monitor_id` and the order column are always included.
+     * `id`, `monitor_id` and the order column are always included.
      * @param {string} options.orderBy "time" (newest by time, same as `ORDER BY time DESC`)
      * or "id" (newest by id, same as `MAX(id)`)
-     * @returns {Promise<Map<number, object[]>>} Rows per (numeric) monitor ID, newest first.
+     * @returns {Promise<Map<number, object[]>>} Rows per (numeric) monitor ID, newest first (ties on time by id).
      * Monitors without heartbeats are absent from the map.
      */
     static async getLatestRowsByMonitor(monitorIDs, limit, { columns = null, orderBy = "time" } = {}) {
@@ -47,7 +47,7 @@ class Heartbeat extends BeanModel {
 
         let selectList = "*";
         if (columns !== null) {
-            const columnSet = new Set([ "monitor_id", orderBy, ...columns ]);
+            const columnSet = new Set([ "id", "monitor_id", orderBy, ...columns ]);
             for (const column of columnSet) {
                 if (!COLUMN_NAME_REGEX.test(column)) {
                     throw new Error("Invalid column name");
@@ -58,6 +58,8 @@ class Heartbeat extends BeanModel {
 
         const uniqueIDs = [ ...new Set(monitorIDs.map(Number)) ].filter(id => Number.isInteger(id));
         const result = new Map();
+        // Ties on time are broken by id so the order is deterministic
+        const orderClause = orderBy === "time" ? "time DESC, id DESC" : "id DESC";
 
         for (let i = 0; i < uniqueIDs.length; i += LATEST_ROWS_CHUNK_SIZE) {
             const chunk = uniqueIDs.slice(i, i + LATEST_ROWS_CHUNK_SIZE);
@@ -65,10 +67,10 @@ class Heartbeat extends BeanModel {
                 SELECT * FROM (
                     SELECT ${selectList} FROM heartbeat
                     WHERE monitor_id = ?
-                    ORDER BY ${orderBy} DESC
+                    ORDER BY ${orderClause}
                     LIMIT ${limit}
                 ) AS latest_${index}
-            `).join(" UNION ALL ") + ` ORDER BY monitor_id ASC, ${orderBy} DESC`;
+            `).join(" UNION ALL ") + ` ORDER BY monitor_id ASC, ${orderClause}`;
 
             const rows = await R.getAll(sql, chunk);
             for (const row of rows) {

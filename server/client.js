@@ -1,7 +1,7 @@
 /*
  * For Client Socket
  */
-const { TimeLogger } = require("../src/util");
+const { TimeLogger, log } = require("../src/util");
 const { R } = require("redbean-node");
 const { UptimeKumaServer } = require("./uptime-kuma-server");
 const server = UptimeKumaServer.getInstance();
@@ -67,7 +67,7 @@ async function sendHeartbeatList(socket, monitorID, toUser = false, overwrite = 
 
 /**
  * Send the heartbeat history of several monitors to the current browser.
- * Emits exactly what sendHeartbeatList(socket, monitorID) emits for each monitor (same rows, same order),
+ * Emits what sendHeartbeatList(socket, monitorID) emits for each monitor (same rows, same order; ties on time by id),
  * but loads them in one bounded round trip per chunk of monitors instead of one query per monitor.
  * @param {Socket} socket Socket.io instance
  * @param {Array<number|string>} monitorIDList IDs of monitors to send heartbeat history for
@@ -80,15 +80,27 @@ async function sendHeartbeatListBatch(socket, monitorIDList) {
 
     // All columns: the rows are sent to the client as-is.
     // Emitted chunk by chunk so the first monitors' history does not wait for the last chunk.
+    // A failing chunk does not stop the others (like the former per-monitor sends); the first error is rethrown.
     const CHUNK_SIZE = 200;
+    let firstError = null;
     for (let i = 0; i < monitorIDList.length; i += CHUNK_SIZE) {
         const chunk = monitorIDList.slice(i, i + CHUNK_SIZE);
-        const latestRows = await Heartbeat.getLatestRowsByMonitor(chunk, 100);
+        let latestRows;
+        try {
+            latestRows = await Heartbeat.getLatestRowsByMonitor(chunk, 100);
+        } catch (e) {
+            log.error("client", "Cannot load heartbeat list: " + e.message);
+            firstError = firstError || e;
+            continue;
+        }
 
         for (const monitorID of chunk) {
             const result = (latestRows.get(Number(monitorID)) || []).slice().reverse();
             socket.emit("heartbeatList", monitorID, result, false);
         }
+    }
+    if (firstError) {
+        throw firstError;
     }
 }
 

@@ -1791,7 +1791,15 @@ class Monitor extends BeanModel {
                     continue;
                 }
                 seenTls.add(row.monitor_id);
-                const tlsInfo = JSON.parse(row.info_json);
+                let tlsInfo;
+                try {
+                    tlsInfo = JSON.parse(row.info_json);
+                } catch (e) {
+                    // Leave it to toPublicJSON's getCertExpiry() fallback, which behaves as before
+                    // (only parsed for https http/keyword/json-query monitors)
+                    certExpiryMap.delete(row.monitor_id);
+                    continue;
+                }
                 if (tlsInfo?.valid && tlsInfo?.certInfo?.daysRemaining) {
                     certExpiryMap.set(row.monitor_id, {
                         certExpiryDaysRemaining: tlsInfo.certInfo.daysRemaining,
@@ -1844,16 +1852,16 @@ class Monitor extends BeanModel {
                     WHERE parent IN (${chunk.map(() => "?").join(",")})
                 `, chunk));
             }
-            const nextLevel = [];
+            const nextLevel = new Set();
             for (const child of children) {
                 if (!rows.has(child.id)) {
                     rows.set(child.id, child);
                 }
-                if (!expanded.has(child.id) && !nextLevel.includes(child.id)) {
-                    nextLevel.push(child.id);
+                if (!expanded.has(child.id)) {
+                    nextLevel.add(child.id);
                 }
             }
-            level = nextLevel;
+            level = [ ...nextLevel ];
         }
 
         let maintenanceLinks = [];

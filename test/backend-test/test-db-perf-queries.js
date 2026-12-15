@@ -1042,3 +1042,16 @@ test("preparePreloadData for one monitor terminates on a parent cycle and matche
         await R.knex("monitor").whereIn("id", [ a, b, c ]).update({ parent: null });
     }
 });
+
+test("preparePublicPreloadData: malformed TLS info only matters where getCertExpiry would read it", async () => {
+    const tcp = await insertMonitor({ name: "bad-tls-tcp",
+        type: "port",
+        url: null });
+    await R.knex("monitor_tls_info").insert({ monitor_id: tcp,
+        info_json: "" });
+    const preload = await Monitor.preparePublicPreloadData([{ id: tcp }], false, true);
+    assert.strictEqual(preload.certExpiry.has(tcp), false, "falls back to getCertExpiry");
+    const bean = await R.findOne("monitor", " id = ? ", [ tcp ]);
+    const json = await bean.toPublicJSON(false, true, preload);
+    assert.strictEqual(json.certExpiryDaysRemaining, undefined, "non-https monitor: no cert info, no parse error");
+});

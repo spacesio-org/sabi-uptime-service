@@ -715,7 +715,7 @@ test("UptimeCalculator.update runs the stat cleanup DELETEs once per bucket, not
     assert.strictEqual(stored.up, 1);
 });
 
-test("updateTlsInfo reads the row once per monitor instance and skips no-op writes", async () => {
+test("updateTlsInfo re-reads the row every beat and skips no-op writes", async () => {
     const id = await insertMonitor({ name: "tls-write" });
     const monitor = await R.findOne("monitor", " id = ? ", [ id ]);
     const cert = (fp) => ({ valid: true,
@@ -730,7 +730,7 @@ test("updateTlsInfo reads the row once per monitor instance and skips no-op writ
         await monitor.updateTlsInfo(cert("A"));
         await monitor.updateTlsInfo(cert("A"));
     });
-    assert.deepStrictEqual(counts, { findOne: 1,
+    assert.deepStrictEqual(counts, { findOne: 3,
         store: 1,
         exec: 0 });
 
@@ -738,33 +738,17 @@ test("updateTlsInfo reads the row once per monitor instance and skips no-op writ
     counts = await countCalls([ "findOne", "store", "exec" ], async () => {
         await monitor.updateTlsInfo(cert("B"));
     });
-    assert.deepStrictEqual(counts, { findOne: 0,
+    assert.deepStrictEqual(counts, { findOne: 1,
         store: 1,
         exec: 1 });
     const rows = await R.getAll("SELECT info_json FROM monitor_tls_info WHERE monitor_id = ?", [ id ]);
     assert.deepStrictEqual(rows, [{ info_json: JSON.stringify(cert("B")) }]);
     assert.strictEqual(await R.getCell("SELECT COUNT(*) FROM notification_sent_history WHERE monitor_id = ?", [ id ]), 0);
 
-    // A new monitor instance (restart) reads the stored row again
-    const restarted = await R.findOne("monitor", " id = ? ", [ id ]);
-    counts = await countCalls([ "findOne", "store" ], async () => {
-        await restarted.updateTlsInfo(cert("B"));
-    });
-    assert.deepStrictEqual(counts, { findOne: 1,
-        store: 0 });
-
-    // A failed write drops the cache so the next beat re-reads the database
-    const originalStore = R.store;
-    R.store = async () => {
-        throw new Error("db down");
-    };
-    await assert.rejects(restarted.updateTlsInfo(cert("C")));
-    R.store = originalStore;
-    counts = await countCalls([ "findOne", "store" ], async () => {
-        await restarted.updateTlsInfo(cert("C"));
-    });
-    assert.deepStrictEqual(counts, { findOne: 1,
-        store: 1 });
+    // Row deleted outside the monitor: recreated on the next beat
+    await R.exec("DELETE FROM monitor_tls_info WHERE monitor_id = ?", [ id ]);
+    await monitor.updateTlsInfo(cert("B"));
+    assert.strictEqual(await R.getCell("SELECT info_json FROM monitor_tls_info WHERE monitor_id = ?", [ id ]), JSON.stringify(cert("B")));
 });
 
 test("checkCertExpiryNotifications sends the same notifications with one sent-history query", async () => {
@@ -972,4 +956,21 @@ test("preparePublicPreloadData chunks large ID lists and picks the lowest-id TLS
     const bean = R.convertToBean("monitor", { id: real });
     assert.deepStrictEqual(preload.certExpiry.get(real), await bean.getCertExpiry(real));
     assert.strictEqual(preload.certExpiry.get(real).certExpiryDaysRemaining, 3);
+});
+
+test("updateTlsInfo: a late write from the replaced monitor instance is corrected by the live instance's next beat", async () => {
+    // restartMonitor (editMonitor) replaces the instance while its in-flight beat may still finish
+    const id = await insertMonitor({ name: "tls-restart" });
+    const oldInstance = await R.findOne("monitor", " id = ? ", [ id ]);
+    const newInstance = await R.findOne("monitor", " id = ? ", [ id ]);
+    const certFor = (fp) => ({ valid: true,
+        certInfo: { fingerprint256: fp,
+            daysRemaining: 30 } });
+
+    await newInstance.updateTlsInfo(certFor("new-url"));
+    await oldInstance.updateTlsInfo(certFor("old-url")); // late write from the stopped instance
+    await newInstance.updateTlsInfo(certFor("new-url")); // live instance's next beat
+
+    const stored = await R.getCol("SELECT info_json FROM monitor_tls_info WHERE monitor_id = ? ORDER BY id", [ id ]);
+    assert.deepStrictEqual(stored, [ JSON.stringify(certFor("new-url")) ]);
 });

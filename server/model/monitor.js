@@ -39,13 +39,6 @@ const rootCertificates = rootCertificatesFingerprints();
 const PREVIOUS_HEARTBEAT_COLUMNS = "id, monitor_id, status, time, ping, retries, down_count";
 
 /**
- * monitor_tls_info bean per running Monitor instance (see updateTlsInfo).
- * Kept outside the bean because assigning a bean to a bean property makes redbean treat it as a relation.
- * @type {WeakMap<Monitor, Bean>}
- */
-const tlsInfoBeanCache = new WeakMap();
-
-/**
  * status:
  *      0 = DOWN
  *      1 = UP
@@ -1168,14 +1161,11 @@ class Monitor extends BeanModel {
      * @returns {Promise<object>} Updated certificate
      */
     async updateTlsInfo(checkCertificateResult) {
-        // This running monitor instance is the only writer of its monitor_tls_info row, so after the first
-        // load the row is kept in memory instead of being re-read on every HTTPS heartbeat.
-        let tlsInfoBean = tlsInfoBeanCache.get(this);
-        if (!tlsInfoBean) {
-            tlsInfoBean = await R.findOne("monitor_tls_info", "monitor_id = ?", [
-                this.id,
-            ]);
-        }
+        // Re-read on every beat on purpose: a replaced instance (restartMonitor) can still write its
+        // in-flight result, and only a fresh read lets the live instance correct it on its next beat.
+        let tlsInfoBean = await R.findOne("monitor_tls_info", "monitor_id = ?", [
+            this.id,
+        ]);
 
         if (tlsInfoBean == null) {
             tlsInfoBean = R.dispense("monitor_tls_info");
@@ -1209,15 +1199,8 @@ class Monitor extends BeanModel {
         const infoJson = JSON.stringify(checkCertificateResult);
         if (tlsInfoBean.info_json !== infoJson) {
             tlsInfoBean.info_json = infoJson;
-            try {
-                await R.store(tlsInfoBean);
-            } catch (e) {
-                // The in-memory row may now differ from the database: reload it next time
-                tlsInfoBeanCache.delete(this);
-                throw e;
-            }
+            await R.store(tlsInfoBean);
         }
-        tlsInfoBeanCache.set(this, tlsInfoBean);
 
         return checkCertificateResult;
     }

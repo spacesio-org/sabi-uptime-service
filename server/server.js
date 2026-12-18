@@ -132,7 +132,7 @@ const twoFAVerifyOptions = {
 const testMode = !!args["test"] || false;
 
 // Must be after io instantiation
-const { sendNotificationList, sendHeartbeatList, sendHeartbeatListBatch, getImportantHeartbeatListCount, getImportantHeartbeatListPaged, getMonitorBeats, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
+const { sendNotificationList, sendHeartbeatList, sendHeartbeatListBatch, getImportantHeartbeatListCount, getImportantHeartbeatListPaged, getMonitorBeats, checkMonitorOwner, clearEvents, clearHeartbeats, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
 const { statusPageSocketHandler } = require("./socket-handlers/status-page-socket-handler");
 const { databaseSocketHandler } = require("./socket-handlers/database-socket-handler");
 const { remoteBrowserSocketHandler } = require("./socket-handlers/remote-browser-socket-handler");
@@ -959,9 +959,13 @@ let needSetup = false;
                 log.info("monitor", `Get Monitor: ${monitorID} User ID: ${socket.userID}`);
 
                 // Same loading as the monitor list (preload input includes `name`, so pathName no longer
-                // ends in "undefined"); scoped to the user's own monitors
+                // ends in "undefined"); scoped to the user's own monitors. getMonitorJSONList() without an ID
+                // would load every monitor, so a missing ID is rejected first.
+                if (!monitorID) {
+                    throw new Error("Monitor not found");
+                }
                 const monitorList = await server.getMonitorJSONList(socket.userID, monitorID);
-                const monitor = Object.values(monitorList)[0];
+                const monitor = monitorList[monitorID];
                 if (!monitor) {
                     throw new Error("Monitor not found");
                 }
@@ -1045,6 +1049,10 @@ let needSetup = false;
                 checkLogin(socket);
 
                 log.info("manage", `Delete Monitor: ${monitorID} User ID: ${socket.userID}`);
+
+                // Check ownership before stopping the running monitor (another user's monitor was stopped
+                // in memory even though the scoped DELETE below then removed nothing)
+                await checkMonitorOwner(socket.userID, monitorID);
 
                 if (monitorID in server.monitorList) {
                     await server.monitorList[monitorID].stop();
@@ -1480,11 +1488,8 @@ let needSetup = false;
 
                 log.info("manage", `Clear Events Monitor: ${monitorID} User ID: ${socket.userID}`);
 
-                await R.exec("UPDATE heartbeat SET msg = ?, important = ? WHERE monitor_id = ? ", [
-                    "",
-                    "0",
-                    monitorID,
-                ]);
+                // Only the user's own monitor
+                await clearEvents(socket.userID, monitorID);
 
                 callback({
                     ok: true,
@@ -1504,9 +1509,8 @@ let needSetup = false;
 
                 log.info("manage", `Clear Heartbeats Monitor: ${monitorID} User ID: ${socket.userID}`);
 
-                await R.exec("DELETE FROM heartbeat WHERE monitor_id = ?", [
-                    monitorID
-                ]);
+                // Only the user's own monitor
+                await clearHeartbeats(socket.userID, monitorID);
 
                 await sendHeartbeatList(socket, monitorID, true, true);
 

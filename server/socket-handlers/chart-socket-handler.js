@@ -1,6 +1,7 @@
 const { checkLogin } = require("../util-server");
 const { UptimeCalculator } = require("../uptime-calculator");
 const { log } = require("../../src/util");
+const { checkMonitorOwner } = require("../client");
 
 module.exports.chartSocketHandler = (socket) => {
     socket.on("getMonitorChartData", async (monitorID, period, callback) => {
@@ -12,6 +13,9 @@ module.exports.chartSocketHandler = (socket) => {
             if (period == null) {
                 throw new Error("Invalid period.");
             }
+
+            // Only the user's own monitor
+            await checkMonitorOwner(socket.userID, monitorID);
 
             let uptimeCalculator = await UptimeCalculator.getUptimeCalculator(monitorID);
 

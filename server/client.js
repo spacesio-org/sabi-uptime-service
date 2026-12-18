@@ -141,6 +141,51 @@ async function sendImportantHeartbeatList(socket, monitorID, toUser = false, ove
 const OWNED_MONITOR_CONDITION = "monitor_id IN (SELECT id FROM monitor WHERE user_id = ?)";
 
 /**
+ * Throw unless the monitor belongs to the user
+ * @param {number} userID ID of the logged-in user
+ * @param {number} monitorID Monitor ID
+ * @returns {Promise<void>}
+ * @throws {Error} When the user does not own the monitor (or it does not exist)
+ */
+async function checkMonitorOwner(userID, monitorID) {
+    const row = await R.getRow("SELECT id FROM monitor WHERE id = ? AND user_id = ?", [
+        monitorID,
+        userID,
+    ]);
+    if (!row) {
+        throw new Error("You do not own this monitor.");
+    }
+}
+
+/**
+ * Clear the events (important flag and message) of a monitor owned by the user
+ * @param {number} userID ID of the logged-in user
+ * @param {number} monitorID Monitor ID
+ * @returns {Promise<void>}
+ */
+async function clearEvents(userID, monitorID) {
+    await checkMonitorOwner(userID, monitorID);
+    await R.exec("UPDATE heartbeat SET msg = ?, important = ? WHERE monitor_id = ? ", [
+        "",
+        "0",
+        monitorID,
+    ]);
+}
+
+/**
+ * Delete all heartbeats of a monitor owned by the user
+ * @param {number} userID ID of the logged-in user
+ * @param {number} monitorID Monitor ID
+ * @returns {Promise<void>}
+ */
+async function clearHeartbeats(userID, monitorID) {
+    await checkMonitorOwner(userID, monitorID);
+    await R.exec("DELETE FROM heartbeat WHERE monitor_id = ?", [
+        monitorID
+    ]);
+}
+
+/**
  * Count important heartbeats (events) of one monitor, or of all monitors, owned by the user.
  * A monitor the user does not own counts as having no events.
  * @param {number} userID ID of the logged-in user
@@ -379,6 +424,9 @@ module.exports = {
     getImportantHeartbeatListCount,
     getImportantHeartbeatListPaged,
     getMonitorBeats,
+    checkMonitorOwner,
+    clearEvents,
+    clearHeartbeats,
     sendProxyList,
     sendAPIKeyList,
     sendInfo,

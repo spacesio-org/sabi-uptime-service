@@ -1,6 +1,8 @@
 import urllib.request
 import time
 
+import utils.transport
+import utils.session
 push_url = "https://example.com/api/push/key?status=up&msg=OK&ping="
 interval = 60
 

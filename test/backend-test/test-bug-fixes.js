@@ -425,19 +425,32 @@ test("getCertExpiry / public preload: malformed monitor_tls_info.info_json means
     assert.strictEqual(json.certExpiryDaysRemaining, "");
 });
 
-test("RSS feed items get a <guid> (monitor id and down-since time)", async () => {
+test("RSS feed items get a stable <guid> per outage (monitor id and down-since time)", async () => {
     const StatusPage = require("../../server/model/status_page");
     const down = await insertMonitor({ name: "rss-down" });
-    const time = dayjs.utc().subtract(3, "minute").format("YYYY-MM-DD HH:mm:ss.SSS");
+    const wentDown = dayjs.utc().subtract(10, "minute").format("YYYY-MM-DD HH:mm:ss.SSS");
+    await insertBeat(down, { status: UP,
+        important: 1,
+        time: dayjs.utc().subtract(20, "minute").format("YYYY-MM-DD HH:mm:ss.SSS") });
+    // Status change to DOWN (important), then further DOWN beats
     await insertBeat(down, { status: DOWN,
-        time });
+        important: 1,
+        time: wentDown });
+    await insertBeat(down, { status: DOWN,
+        time: dayjs.utc().subtract(5, "minute").format("YYYY-MM-DD HH:mm:ss.SSS") });
     const statusPageID = await insertPublicStatusPage("rss-page", [ down ]);
     const statusPage = await R.findOne("status_page", " id = ? ", [ statusPageID ]);
 
     const rss = await StatusPage.renderRSS(statusPage, "rss-page");
     assert.match(rss, /<title><!\[CDATA\[rss-down is down\]\]><\/title>/);
-    assert.ok(rss.includes(`<guid>${down}-${time}</guid>`), rss);
+    assert.ok(rss.includes(`<guid>${down}-${wentDown}</guid>`), rss);
+    assert.ok(rss.includes(`has been down since ${wentDown}`), rss);
     assert.ok(!rss.includes("undefined"));
+
+    // A later beat of the same outage keeps the same guid
+    await insertBeat(down, { status: DOWN,
+        time: dayjs.utc().subtract(1, "minute").format("YYYY-MM-DD HH:mm:ss.SSS") });
+    assert.ok((await StatusPage.renderRSS(statusPage, "rss-page")).includes(`<guid>${down}-${wentDown}</guid>`));
 });
 
 test("getMonitor: the single-monitor JSON has the full pathName and is scoped to the user", async () => {
@@ -628,4 +641,19 @@ test("security: chart data, clear events / heartbeats and delete only act on the
     assert.strictEqual(own.ok, true);
     const { UptimeCalculator } = require("../../server/uptime-calculator");
     await UptimeCalculator.remove(mine);
+});
+
+test("security: monitor tag add/edit/delete and delete monitor check ownership (server.js handlers)", async () => {
+    // The socket handlers live in server.js (not loadable in a unit test); assert each one calls the check
+    const fs = require("fs");
+    const source = fs.readFileSync(path.join(ROOT, "server/server.js"), "utf8");
+    for (const event of [ "addMonitorTag", "editMonitorTag", "deleteMonitorTag", "deleteMonitor", "clearEvents", "clearHeartbeats" ]) {
+        const start = source.indexOf(`socket.on("${event}"`);
+        assert.ok(start > 0, event);
+        const body = source.slice(start, source.indexOf("socket.on(", start + 10));
+        assert.match(body, /checkMonitorOwner\(socket\.userID, monitorID\)|clear(Events|Heartbeats)\(socket\.userID, monitorID\)/, event);
+    }
+    const deleteBody = source.slice(source.indexOf("socket.on(\"deleteMonitor\""), source.indexOf("socket.on(", source.indexOf("socket.on(\"deleteMonitor\"") + 10));
+    assert.ok(deleteBody.indexOf("checkMonitorOwner") < deleteBody.indexOf(".stop()"), "ownership checked before stopping the monitor");
+    assert.match(deleteBody, /UptimeCalculator\.remove\(monitorID\)/, "calculator dropped on delete");
 });

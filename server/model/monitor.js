@@ -290,7 +290,8 @@ class Monitor extends BeanModel {
         try {
             return JSON.parse(infoJSON);
         } catch (e) {
-            log.warn("monitor", "Ignoring malformed monitor_tls_info.info_json: " + e.message);
+            // debug: an empty / malformed row is a steady state and would log on every status page render
+            log.debug("monitor", "Ignoring malformed monitor_tls_info.info_json: " + e.message);
             return null;
         }
     }
@@ -1702,10 +1703,10 @@ class Monitor extends BeanModel {
      */
     static async isUnderMaintenance(monitorID, visited = new Set()) {
         // A parent cycle (A -> B -> A) must not recurse forever: each monitor is checked once
-        if (visited.has(monitorID)) {
+        if (visited.has(Number(monitorID))) {
             return false;
         }
-        visited.add(monitorID);
+        visited.add(Number(monitorID));
 
         const server = UptimeKumaServer.getInstance();
         // No maintenance is loaded in memory, so getMaintenance() below can never resolve to an active one.

@@ -83,18 +83,45 @@ class StatusPage extends BeanModel {
             updated: new Date(), // optional, default = today
         });
 
+        const downSince = await StatusPage.getDownSince(heartbeats.map(heartbeat => heartbeat.id));
+
         heartbeats.forEach(heartbeat => {
+            // When the monitor went down (its latest status change), not the time of its latest beat
+            const since = downSince.get(Number(heartbeat.id)) ?? heartbeat.time;
             feed.addItem({
                 title: `${heartbeat.name} is down`,
-                description: `${heartbeat.name} has been down since ${heartbeat.time}`,
-                // One item per monitor and down-since time (`monitorID` does not exist on these objects,
-                // which left every item without a <guid>)
-                id: `${heartbeat.id}-${heartbeat.time}`,
-                date: new Date(heartbeat.time),
+                description: `${heartbeat.name} has been down since ${since}`,
+                // One stable item per outage: monitor id + down-since time. (`monitorID` does not exist on
+                // these objects, which left every item without a <guid>.)
+                id: `${heartbeat.id}-${since}`,
+                date: new Date(since),
             });
         });
 
         return feed.rss2();
+    }
+
+    /**
+     * Time each monitor went down: the time of its latest important (status change) heartbeat, when that
+     * beat is DOWN. Only called for the DOWN monitors of an RSS feed; each lookup is a bounded read on
+     * monitor_important_time_index.
+     * @param {number[]} monitorIDs Monitor IDs
+     * @returns {Promise<Map<number, string>>} Down-since time per monitor ID (absent when unknown)
+     */
+    static async getDownSince(monitorIDs) {
+        const result = new Map();
+        for (const monitorID of new Set(monitorIDs.map(Number))) {
+            const row = await R.getRow(`
+                SELECT status, time FROM heartbeat
+                WHERE monitor_id = ? AND important = 1
+                ORDER BY time DESC
+                LIMIT 1
+            `, [ monitorID ]);
+            if (row && row.status === DOWN) {
+                result.set(monitorID, row.time);
+            }
+        }
+        return result;
     }
 
     /**

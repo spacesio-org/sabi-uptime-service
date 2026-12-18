@@ -784,6 +784,8 @@ test("checkCertExpiryNotifications sends the same notifications with one sent-hi
         return "ok";
     };
 
+    // The "already sent" checks only (the claim taken before each send is counted separately)
+    const sentCheckSQL = /notification_sent_history WHERE type = \? AND monitor_id = \?( AND days <= \?)?$/;
     const runScenario = async (name, useBatch, existingDays) => {
         const id = await insertMonitor({ name });
         await R.knex("monitor_notification").insert({ monitor_id: id,
@@ -797,7 +799,7 @@ test("checkCertExpiryNotifications sends the same notifications with one sent-hi
         sent.length = 0;
         let counts;
         if (useBatch) {
-            counts = await countCalls([ "getRow", "getCol" ], () => monitor.checkCertExpiryNotifications(chain), /notification_sent_history/);
+            counts = await countCalls([ "getRow", "getCol" ], () => monitor.checkCertExpiryNotifications(chain), sentCheckSQL);
         } else {
             // Legacy behaviour: one existence query per target-days / certificate combination
             const notificationList = await Monitor.getNotificationList(monitor);
@@ -811,7 +813,7 @@ test("checkCertExpiryNotifications sends the same notifications with one sent-hi
                         certInfo = certInfo.issuerCertificate;
                     }
                 }
-            }, /notification_sent_history/);
+            }, sentCheckSQL);
         }
         const history = await R.getCol("SELECT days FROM notification_sent_history WHERE monitor_id = ? ORDER BY id", [ id ]);
         return { sent: sent.map(msg => msg.replace(name, "")),

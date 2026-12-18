@@ -39,6 +39,18 @@ const rootCertificates = rootCertificatesFingerprints();
 const PREVIOUS_HEARTBEAT_COLUMNS = "id, monitor_id, status, time, ping, retries, down_count";
 
 /**
+ * Whether a database error is a UNIQUE / duplicate-key violation (SQLite or MariaDB/MySQL)
+ * @param {Error} error Error thrown by the driver
+ * @returns {boolean} True for a unique constraint violation
+ */
+function isUniqueViolation(error) {
+    return error?.code === "ER_DUP_ENTRY"
+        || error?.errno === 1062
+        || /SQLITE_CONSTRAINT/.test(error?.code ?? "") && /UNIQUE/i.test(error?.message ?? "")
+        || /UNIQUE constraint failed/i.test(error?.message ?? "");
+}
+
+/**
  * Max IDs per `IN (...)` list. SQLite's default SQLITE_MAX_VARIABLE_NUMBER is 999 on older builds.
  */
 const IN_LIST_CHUNK_SIZE = 500;
@@ -1557,6 +1569,17 @@ class Monitor extends BeanModel {
             return;
         }
 
+        // Claim the notification in the database before sending, so two overlapping checks of the same
+        // monitor (e.g. the replaced and the live instance during restartMonitor) cannot both send it.
+        // Previously both passed the "already sent" check, both sent, and the second INSERT then failed.
+        if (!await this.claimCertNotification(targetDays)) {
+            log.debug("monitor", "Certificate notification claimed by another check, no need to send again");
+            if (sentDays) {
+                sentDays.push(targetDays);
+            }
+            return;
+        }
+
         let sent = false;
         log.debug("monitor", "Send certificate notification");
 
@@ -1572,15 +1595,58 @@ class Monitor extends BeanModel {
         }
 
         if (sent) {
+            if (sentDays) {
+                sentDays.push(targetDays);
+            }
+        } else {
+            // Nothing was sent: release the claim so a later check retries, as before (no history row)
+            await R.exec("DELETE FROM notification_sent_history WHERE type = ? AND monitor_id = ? AND days = ?", [
+                "certificate",
+                this.id,
+                targetDays,
+            ]);
+        }
+    }
+
+    /**
+     * Atomically claim the certificate notification for `targetDays`.
+     *
+     * The INSERT relies on the UNIQUE (type, monitor_id, days) constraint of notification_sent_history, so only
+     * one of several concurrent checks gets the row for the same `targetDays`. A claim for a smaller `days`
+     * also covers this one (the "already sent" check is `days <= targetDays`), so after inserting, the claim is
+     * kept only if no smaller `days` row exists; otherwise it is withdrawn. Of concurrent claims for different
+     * thresholds, exactly the smallest one survives.
+     * @param {number} targetDays Days threshold to claim
+     * @returns {Promise<boolean>} True when this check owns the notification and must send it
+     */
+    async claimCertNotification(targetDays) {
+        try {
             await R.exec("INSERT INTO notification_sent_history (type, monitor_id, days) VALUES(?, ?, ?)", [
                 "certificate",
                 this.id,
                 targetDays,
             ]);
-            if (sentDays) {
-                sentDays.push(targetDays);
+        } catch (e) {
+            if (isUniqueViolation(e)) {
+                return false;
             }
+            throw e;
         }
+
+        const covered = await R.getRow("SELECT id FROM notification_sent_history WHERE type = ? AND monitor_id = ? AND days < ?", [
+            "certificate",
+            this.id,
+            targetDays,
+        ]);
+        if (covered) {
+            await R.exec("DELETE FROM notification_sent_history WHERE type = ? AND monitor_id = ? AND days = ?", [
+                "certificate",
+                this.id,
+                targetDays,
+            ]);
+            return false;
+        }
+        return true;
     }
 
     /**

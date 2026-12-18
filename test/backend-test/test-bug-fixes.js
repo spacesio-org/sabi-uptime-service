@@ -463,3 +463,72 @@ test("getMonitor: the single-monitor JSON has the full pathName and is scoped to
         active: 1 }]);
     assert.deepStrictEqual(old.paths.get(child), [ "gm-parent", undefined ], "documents the old bug");
 });
+
+test("certificate notification: overlapping checks of one monitor send it once (claim before send)", async () => {
+    const { Notification } = require("../../server/notification");
+    const id = await insertMonitor({ name: "cert-claim" });
+    const notificationList = [{ name: "n",
+        config: JSON.stringify({ type: "dummy" }) }];
+    const sent = [];
+    const originalSend = Notification.send;
+    Notification.send = async (config, msg) => {
+        // The send is a network call: let the other check run meanwhile
+        await new Promise(resolve => setTimeout(resolve, 20));
+        sent.push(msg);
+        return "ok";
+    };
+    try {
+        // Replaced and live monitor instance during restartMonitor
+        const replaced = await R.findOne("monitor", " id = ? ", [ id ]);
+        const live = await R.findOne("monitor", " id = ? ", [ id ]);
+        const results = await Promise.allSettled([
+            replaced.sendCertNotificationByTargetDays("leaf", "server", 5, 7, notificationList, []),
+            live.sendCertNotificationByTargetDays("leaf", "server", 5, 7, notificationList, []),
+        ]);
+        // Old code: both sent, then the second INSERT failed on UNIQUE(type, monitor_id, days)
+        assert.deepStrictEqual(results.map(r => r.status), [ "fulfilled", "fulfilled" ]);
+        assert.strictEqual(sent.length, 1);
+        assert.deepStrictEqual(await R.getCol("SELECT days FROM notification_sent_history WHERE monitor_id = ?", [ id ]), [ 7 ]);
+
+        // Already sent: nothing more
+        await live.sendCertNotificationByTargetDays("leaf", "server", 5, 7, notificationList, null);
+        assert.strictEqual(sent.length, 1);
+    } finally {
+        Notification.send = originalSend;
+    }
+});
+
+test("certificate notification: a failed send releases the claim, a smaller sent threshold covers larger ones", async () => {
+    const { Notification } = require("../../server/notification");
+    const id = await insertMonitor({ name: "cert-release" });
+    const monitor = await R.findOne("monitor", " id = ? ", [ id ]);
+    const notificationList = [{ name: "n",
+        config: JSON.stringify({ type: "dummy" }) }];
+    const originalSend = Notification.send;
+    let fail = true;
+    const sent = [];
+    Notification.send = async (config, msg) => {
+        if (fail) {
+            throw new Error("provider down");
+        }
+        sent.push(msg);
+        return "ok";
+    };
+    try {
+        // Every provider failed: no history row (as before), so the next check retries
+        await monitor.sendCertNotificationByTargetDays("leaf", "server", 5, 7, notificationList, []);
+        assert.strictEqual(await R.getCell("SELECT COUNT(*) FROM notification_sent_history WHERE monitor_id = ?", [ id ]), 0);
+        fail = false;
+        await monitor.sendCertNotificationByTargetDays("leaf", "server", 5, 7, notificationList, []);
+        assert.strictEqual(sent.length, 1);
+        assert.deepStrictEqual(await R.getCol("SELECT days FROM notification_sent_history WHERE monitor_id = ?", [ id ]), [ 7 ]);
+
+        // A concurrent check with a stale (empty) history snapshot for the 14-day threshold:
+        // the 7-day row covers it, so its claim is withdrawn and nothing is sent
+        await monitor.sendCertNotificationByTargetDays("leaf", "server", 5, 14, notificationList, []);
+        assert.strictEqual(sent.length, 1);
+        assert.deepStrictEqual(await R.getCol("SELECT days FROM notification_sent_history WHERE monitor_id = ?", [ id ]), [ 7 ]);
+    } finally {
+        Notification.send = originalSend;
+    }
+});

@@ -308,3 +308,119 @@ test("UptimeCalculator.getUptimeCalculator: concurrent first calls share one ini
     assert.ok(retried.minutelyUptimeDataList.length() > 0, "loaded on retry");
     await UptimeCalculator.remove(monitorID);
 });
+
+test("hierarchy helpers terminate on a parent cycle and match the batched preload", async () => {
+    const a = await insertMonitor({ name: "cyc-a" });
+    const b = await insertMonitor({ name: "cyc-b",
+        parent: a });
+    const c = await insertMonitor({ name: "cyc-c",
+        parent: b });
+    // a -> c closes the cycle a -> b -> c -> a
+    await R.knex("monitor").where({ id: a }).update({ parent: c });
+
+    const withTimeout = (promise) => Promise.race([
+        promise,
+        new Promise((_, reject) => setTimeout(() => reject(new Error("did not terminate")), 2000)),
+    ]);
+
+    assert.deepStrictEqual(await withTimeout(Monitor.getAllChildrenIDs(a)), [ b, c ]);
+    assert.deepStrictEqual(await withTimeout(Monitor.getAllPath(a, "cyc-a")), [ "cyc-b", "cyc-c", "cyc-a" ]);
+    assert.strictEqual(await withTimeout(Monitor.isParentActive(a)), true);
+
+    // Same results as the batched preparePreloadData (which already guarded cycles)
+    const preload = await Monitor.preparePreloadData([
+        { id: a,
+            name: "cyc-a",
+            active: 1 },
+        { id: b,
+            name: "cyc-b",
+            active: 1 },
+    ]);
+    assert.deepStrictEqual(preload.childrenIDs.get(a), await Monitor.getAllChildrenIDs(a));
+    assert.deepStrictEqual(preload.paths.get(a), await Monitor.getAllPath(a, "cyc-a"));
+    assert.deepStrictEqual(preload.paths.get(b), await Monitor.getAllPath(b, "cyc-b"));
+
+    // isUnderMaintenance walks parents; with a maintenance loaded it must still terminate
+    fakeServer.maintenanceList = { 999: { isUnderMaintenance: async () => false } };
+    try {
+        assert.strictEqual(await withTimeout(Monitor.isUnderMaintenance(a)), false);
+    } finally {
+        fakeServer.maintenanceList = {};
+    }
+
+    // An inactive ancestor in the cycle is still reported
+    await R.knex("monitor").where({ id: c }).update({ active: 0 });
+    // isParentActive returns the raw `active` value (0), as before
+    assert.strictEqual(!!await withTimeout(Monitor.isParentActive(a)), false);
+    await R.knex("monitor").whereIn("id", [ a, b, c ]).update({ parent: null });
+});
+
+test("getAllPath / getAllChildrenIDs / isParentActive are unchanged without cycles", async () => {
+    const root = await insertMonitor({ name: "tree-root" });
+    const mid = await insertMonitor({ name: "tree-mid",
+        parent: root,
+        active: 0 });
+    const leaf1 = await insertMonitor({ name: "tree-leaf1",
+        parent: mid });
+    const leaf2 = await insertMonitor({ name: "tree-leaf2",
+        parent: root });
+    assert.deepStrictEqual(await Monitor.getAllChildrenIDs(root), [ mid, leaf1, leaf2 ]);
+    assert.deepStrictEqual(await Monitor.getAllPath(leaf1, "tree-leaf1"), [ "tree-root", "tree-mid", "tree-leaf1" ]);
+    assert.deepStrictEqual(await Monitor.getAllPath(root, "tree-root"), [ "tree-root" ]);
+    assert.strictEqual(!!await Monitor.isParentActive(leaf1), false);
+    assert.strictEqual(await Monitor.isParentActive(leaf2), true);
+});
+
+test("getMonitorNotification / getMonitorTag chunk long IN lists", async () => {
+    const [ tagID ] = await R.knex("tag").insert({ name: "chunk-tag",
+        color: "#000" });
+    const [ notificationID ] = await R.knex("notification").insert({ name: "chunk-n",
+        config: "{}",
+        active: 1,
+        user_id: 1,
+        is_default: 0 });
+    const ids = [];
+    for (let i = 0; i < 1200; i++) {
+        ids.push(await insertMonitor({ name: `chunk-${i}` }));
+    }
+    await R.knex.batchInsert("monitor_tag", ids.map(id => ({ monitor_id: id,
+        tag_id: tagID,
+        value: "" })), 200);
+    await R.knex.batchInsert("monitor_notification", ids.map(id => ({ monitor_id: id,
+        notification_id: notificationID })), 200);
+
+    // 1200 IDs: more than SQLite's historical 999 bound-parameter limit in one statement
+    const tags = await Monitor.getMonitorTag(ids);
+    const notifications = await Monitor.getMonitorNotification(ids);
+    assert.strictEqual(tags.length, 1200);
+    assert.strictEqual(notifications.length, 1200);
+    assert.deepStrictEqual(Object.keys(tags[0]).sort(), [ "color", "monitor_id", "name", "tag_id", "value" ]);
+    assert.deepStrictEqual(Object.keys(notifications[0]).sort(), [ "monitor_id", "notification_id" ]);
+    assert.deepStrictEqual(await Monitor.getMonitorTag([]), []);
+
+    // Above SQLite's bound-parameter limit (32766): one unchunked IN list failed with "too many SQL variables"
+    const many = Array.from({ length: 40000 }, (_, i) => 1000000000 + i);
+    assert.deepStrictEqual(await Monitor.getMonitorTag(many), []);
+    assert.deepStrictEqual(await Monitor.getMonitorNotification(many), []);
+});
+
+test("getCertExpiry / public preload: malformed monitor_tls_info.info_json means no valid certificate instead of an error", async () => {
+    const https = await insertMonitor({ name: "bad-tls-https",
+        url: "https://bad-tls.example.com" });
+    await R.knex("monitor_tls_info").insert({ monitor_id: https,
+        info_json: "{not json" });
+    const bean = await R.findOne("monitor", " id = ? ", [ https ]);
+
+    assert.deepStrictEqual(await bean.getCertExpiry(https), {
+        certExpiryDaysRemaining: "",
+        validCert: false,
+    });
+    const preload = await Monitor.preparePublicPreloadData([{ id: https }], false, true);
+    assert.deepStrictEqual(preload.certExpiry.get(https), {
+        certExpiryDaysRemaining: "",
+        validCert: false,
+    });
+    const json = await bean.toPublicJSON(false, true, preload);
+    assert.strictEqual(json.validCert, false);
+    assert.strictEqual(json.certExpiryDaysRemaining, "");
+});

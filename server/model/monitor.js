@@ -39,6 +39,11 @@ const rootCertificates = rootCertificatesFingerprints();
 const PREVIOUS_HEARTBEAT_COLUMNS = "id, monitor_id, status, time, ping, retries, down_count";
 
 /**
+ * Max IDs per `IN (...)` list. SQLite's default SQLITE_MAX_VARIABLE_NUMBER is 999 on older builds.
+ */
+const IN_LIST_CHUNK_SIZE = 500;
+
+/**
  * status:
  *      0 = DOWN
  *      1 = UP
@@ -242,7 +247,7 @@ class Monitor extends BeanModel {
         ]);
         let tlsInfo;
         if (tlsInfoBean) {
-            tlsInfo = JSON.parse(tlsInfoBean?.info_json);
+            tlsInfo = Monitor.parseTlsInfoJSON(tlsInfoBean.info_json);
             if (tlsInfo?.valid && tlsInfo?.certInfo?.daysRemaining) {
                 return {
                     certExpiryDaysRemaining: tlsInfo.certInfo.daysRemaining,
@@ -254,6 +259,21 @@ class Monitor extends BeanModel {
             certExpiryDaysRemaining: "",
             validCert: false
         };
+    }
+
+    /**
+     * Parse a monitor_tls_info.info_json value. A malformed or empty value (e.g. a partial write)
+     * is treated as "no certificate info" instead of failing the whole status page.
+     * @param {string|null} infoJSON Stored JSON
+     * @returns {object|null} Parsed TLS info, or null when it cannot be parsed
+     */
+    static parseTlsInfoJSON(infoJSON) {
+        try {
+            return JSON.parse(infoJSON);
+        } catch (e) {
+            log.warn("monitor", "Ignoring malformed monitor_tls_info.info_json: " + e.message);
+            return null;
+        }
     }
 
     /**
@@ -1611,9 +1631,16 @@ class Monitor extends BeanModel {
     /**
      * Check if monitor is under maintenance
      * @param {number} monitorID ID of monitor to check
+     * @param {Set<number>} visited Monitors already checked (internal, guards against parent cycles)
      * @returns {Promise<boolean>} Is the monitor under maintenance
      */
-    static async isUnderMaintenance(monitorID) {
+    static async isUnderMaintenance(monitorID, visited = new Set()) {
+        // A parent cycle (A -> B -> A) must not recurse forever: each monitor is checked once
+        if (visited.has(monitorID)) {
+            return false;
+        }
+        visited.add(monitorID);
+
         const server = UptimeKumaServer.getInstance();
         // No maintenance is loaded in memory, so getMaintenance() below can never resolve to an active one.
         // Avoid the DB round trip on every heartbeat tick.
@@ -1635,7 +1662,7 @@ class Monitor extends BeanModel {
 
         const parent = await Monitor.getParent(monitorID);
         if (parent != null) {
-            return await Monitor.isUnderMaintenance(parent.id);
+            return await Monitor.isUnderMaintenance(parent.id, visited);
         }
 
         return false;
@@ -1686,11 +1713,27 @@ class Monitor extends BeanModel {
      * @returns {Promise<LooseObject<any>>} object
      */
     static async getMonitorNotification(monitorIDs) {
-        return await R.getAll(`
+        // Chunked: one IN list per 500 IDs stays below SQLite's / MariaDB's bound-parameter limits
+        return await Monitor.getAllInChunks(monitorIDs, (placeholders) => `
             SELECT monitor_notification.monitor_id, monitor_notification.notification_id
             FROM monitor_notification
-            WHERE monitor_notification.monitor_id IN (${monitorIDs.map((_) => "?").join(",")})
-        `, monitorIDs);
+            WHERE monitor_notification.monitor_id IN (${placeholders})
+        `);
+    }
+
+    /**
+     * Run an `IN (...)` query once per chunk of IDs and concatenate the rows (in chunk order).
+     * @param {Array} ids IDs to bind (an empty list returns no rows without a query)
+     * @param {function(string): string} buildSQL Builds the SQL from the chunk's placeholder list
+     * @returns {Promise<object[]>} Rows of all chunks
+     */
+    static async getAllInChunks(ids, buildSQL) {
+        const rows = [];
+        for (let i = 0; i < ids.length; i += IN_LIST_CHUNK_SIZE) {
+            const chunk = ids.slice(i, i + IN_LIST_CHUNK_SIZE);
+            rows.push(...await R.getAll(buildSQL(chunk.map(() => "?").join(",")), chunk));
+        }
+        return rows;
     }
 
     /**
@@ -1699,12 +1742,13 @@ class Monitor extends BeanModel {
      * @returns {Promise<LooseObject<any>>} object
      */
     static async getMonitorTag(monitorIDs) {
-        return await R.getAll(`
+        // Chunked: one IN list per 500 IDs stays below SQLite's / MariaDB's bound-parameter limits
+        return await Monitor.getAllInChunks(monitorIDs, (placeholders) => `
             SELECT monitor_tag.monitor_id, monitor_tag.tag_id, monitor_tag.value, tag.name, tag.color
             FROM monitor_tag
             JOIN tag ON monitor_tag.tag_id = tag.id
-            WHERE monitor_tag.monitor_id IN (${monitorIDs.map((_) => "?").join(",")})
-        `, monitorIDs);
+            WHERE monitor_tag.monitor_id IN (${placeholders})
+        `);
     }
 
     /**
@@ -1791,15 +1835,8 @@ class Monitor extends BeanModel {
                     continue;
                 }
                 seenTls.add(row.monitor_id);
-                let tlsInfo;
-                try {
-                    tlsInfo = JSON.parse(row.info_json);
-                } catch (e) {
-                    // Leave it to toPublicJSON's getCertExpiry() fallback, which behaves as before
-                    // (only parsed for https http/keyword/json-query monitors)
-                    certExpiryMap.delete(row.monitor_id);
-                    continue;
-                }
+                // Same parsing as getCertExpiry(): malformed info means no valid certificate info
+                const tlsInfo = Monitor.parseTlsInfoJSON(row.info_json);
                 if (tlsInfo?.valid && tlsInfo?.certInfo?.daysRemaining) {
                     certExpiryMap.set(row.monitor_id, {
                         certExpiryDaysRemaining: tlsInfo.certInfo.daysRemaining,
@@ -2114,12 +2151,11 @@ class Monitor extends BeanModel {
     static async getAllPath(monitorID, name) {
         const path = [ name ];
 
-        if (this.parent === null) {
-            return path;
-        }
-
+        // Stop at the first ancestor already on the path, so a parent cycle cannot loop forever
+        const visited = new Set([ Number(monitorID) ]);
         let parent = await Monitor.getParent(monitorID);
-        while (parent !== null) {
+        while (parent && !visited.has(Number(parent.id))) {
+            visited.add(Number(parent.id));
             path.unshift(parent.name);
             parent = await Monitor.getParent(parent.id);
         }
@@ -2130,9 +2166,10 @@ class Monitor extends BeanModel {
     /**
      * Gets recursive all child ids
      * @param {number} monitorID ID of the monitor to get
+     * @param {Set<number>} visited Monitors already listed (internal, guards against parent cycles)
      * @returns {Promise<Array>} IDs of all children
      */
-    static async getAllChildrenIDs(monitorID) {
+    static async getAllChildrenIDs(monitorID, visited = new Set([ Number(monitorID) ])) {
         const childs = await Monitor.getChildren(monitorID);
 
         if (childs === null) {
@@ -2142,8 +2179,13 @@ class Monitor extends BeanModel {
         let childrenIDs = [];
 
         for (const child of childs) {
+            // Each monitor is listed once and never as its own descendant, so a parent cycle terminates
+            if (visited.has(Number(child.id))) {
+                continue;
+            }
+            visited.add(Number(child.id));
             childrenIDs.push(child.id);
-            childrenIDs = childrenIDs.concat(await Monitor.getAllChildrenIDs(child.id));
+            childrenIDs = childrenIDs.concat(await Monitor.getAllChildrenIDs(child.id, visited));
         }
 
         return childrenIDs;
@@ -2163,16 +2205,19 @@ class Monitor extends BeanModel {
     /**
      * Checks recursive if parent (ancestors) are active
      * @param {number} monitorID ID of the monitor to get
+     * @param {Set<number>} visited Monitors already checked (internal, guards against parent cycles)
      * @returns {Promise<boolean>} Is the parent monitor active?
      */
-    static async isParentActive(monitorID) {
+    static async isParentActive(monitorID, visited = new Set([ Number(monitorID) ])) {
         const parent = await Monitor.getParent(monitorID);
 
-        if (parent === null) {
+        // No parent, or the parent was already checked (parent cycle): nothing more up the chain
+        if (!parent || visited.has(Number(parent.id))) {
             return true;
         }
+        visited.add(Number(parent.id));
 
-        const parentActive = await Monitor.isParentActive(parent.id);
+        const parentActive = await Monitor.isParentActive(parent.id, visited);
         return parent.active && parentActive;
     }
 

@@ -1050,7 +1050,9 @@ test("preparePublicPreloadData: malformed TLS info only matters where getCertExp
     await R.knex("monitor_tls_info").insert({ monitor_id: tcp,
         info_json: "" });
     const preload = await Monitor.preparePublicPreloadData([{ id: tcp }], false, true);
-    assert.strictEqual(preload.certExpiry.has(tcp), false, "falls back to getCertExpiry");
+    // Malformed info is now "no valid certificate" in both getCertExpiry() and the preload (round 4 fix)
+    assert.deepStrictEqual(preload.certExpiry.get(tcp), { certExpiryDaysRemaining: "",
+        validCert: false });
     const bean = await R.findOne("monitor", " id = ? ", [ tcp ]);
     const json = await bean.toPublicJSON(false, true, preload);
     assert.strictEqual(json.certExpiryDaysRemaining, undefined, "non-https monitor: no cert info, no parse error");

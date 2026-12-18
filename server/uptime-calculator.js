@@ -15,6 +15,13 @@ class UptimeCalculator {
     static list = {};
 
     /**
+     * In-flight first loads, so concurrent callers share one init() and nobody gets a calculator before it is loaded.
+     * @private
+     * @type {{string:Promise<UptimeCalculator>}}
+     */
+    static loading = {};
+
+    /**
      * For testing purposes, we can set the current date to a specific date.
      * @type {dayjs.Dayjs}
      */
@@ -55,6 +62,13 @@ class UptimeCalculator {
     lastMinutelyStatBean = null;
 
     /**
+     * Last time bucket for which expired stat rows were cleaned up.
+     * Cleanup is only needed when the bucket rolls over, not on every heartbeat.
+     */
+    lastMinutelyCleanupKey = null;
+    lastHourlyCleanupKey = null;
+
+    /**
      * For migration purposes.
      * @type {boolean}
      */
@@ -74,11 +88,30 @@ class UptimeCalculator {
             throw new Error("Monitor ID is required");
         }
 
-        if (!UptimeCalculator.list[monitorID]) {
-            UptimeCalculator.list[monitorID] = new UptimeCalculator();
-            await UptimeCalculator.list[monitorID].init(monitorID);
+        if (UptimeCalculator.list[monitorID]) {
+            return UptimeCalculator.list[monitorID];
         }
-        return UptimeCalculator.list[monitorID];
+
+        // Register the calculator only after init() has loaded its data. Registering it first let a
+        // concurrent caller (heartbeat, status page, badge) read or update() an empty calculator, whose
+        // stat rows were then written from incomplete data. Concurrent first calls share one init().
+        if (!UptimeCalculator.loading[monitorID]) {
+            const calculator = new UptimeCalculator();
+            const loading = calculator.init(monitorID).then(() => {
+                if (UptimeCalculator.loading[monitorID] === loading) {
+                    delete UptimeCalculator.loading[monitorID];
+                    UptimeCalculator.list[monitorID] = calculator;
+                }
+                return calculator;
+            }, (error) => {
+                if (UptimeCalculator.loading[monitorID] === loading) {
+                    delete UptimeCalculator.loading[monitorID];
+                }
+                throw error;
+            });
+            UptimeCalculator.loading[monitorID] = loading;
+        }
+        return await UptimeCalculator.loading[monitorID];
     }
 
     /**
@@ -88,6 +121,7 @@ class UptimeCalculator {
      */
     static async remove(monitorID) {
         delete UptimeCalculator.list[monitorID];
+        delete UptimeCalculator.loading[monitorID];
     }
 
     /**
@@ -117,10 +151,32 @@ class UptimeCalculator {
 
         let now = this.getCurrentDate();
 
-        // Load minutely data from database (recent 24 hours only)
-        let minutelyStatBeans = await R.find("stat_minutely", " monitor_id = ? AND timestamp > ? ORDER BY timestamp", [
-            monitorID,
-            this.getMinutelyKey(now.subtract(24, "hour")),
+        // Load minutely / hourly / daily data in parallel (independent queries)
+        const minutelyKey = this.getMinutelyKey(now.subtract(24, "hour"));
+        const hourlyKey = this.getHourlyKey(now.subtract(30, "day"));
+        const dailyKey = this.getDailyKey(now.subtract(365, "day"));
+
+        const statColumns = "timestamp, ping, ping_min, ping_max, up, down, extras";
+        const [
+            minutelyStatBeans,
+            hourlyStatBeans,
+            dailyStatBeans,
+        ] = await Promise.all([
+            // Load minutely data from database (recent 24 hours only)
+            R.getAll(`SELECT ${statColumns} FROM stat_minutely WHERE monitor_id = ? AND timestamp > ? ORDER BY timestamp`, [
+                monitorID,
+                minutelyKey,
+            ]),
+            // Load hourly data from database (recent 30 days only)
+            R.getAll(`SELECT ${statColumns} FROM stat_hourly WHERE monitor_id = ? AND timestamp > ? ORDER BY timestamp`, [
+                monitorID,
+                hourlyKey,
+            ]),
+            // Load daily data from database (recent 365 days only)
+            R.getAll(`SELECT ${statColumns} FROM stat_daily WHERE monitor_id = ? AND timestamp > ? ORDER BY timestamp`, [
+                monitorID,
+                dailyKey,
+            ]),
         ]);
 
         for (let bean of minutelyStatBeans) {
@@ -128,8 +184,8 @@ class UptimeCalculator {
                 up: bean.up,
                 down: bean.down,
                 avgPing: bean.ping,
-                minPing: bean.pingMin,
-                maxPing: bean.pingMax,
+                minPing: bean.ping_min,
+                maxPing: bean.ping_max,
             };
 
             if (bean.extras != null) {
@@ -143,19 +199,13 @@ class UptimeCalculator {
             this.minutelyUptimeDataList.push(key, data);
         }
 
-        // Load hourly data from database (recent 30 days only)
-        let hourlyStatBeans = await R.find("stat_hourly", " monitor_id = ? AND timestamp > ? ORDER BY timestamp", [
-            monitorID,
-            this.getHourlyKey(now.subtract(30, "day")),
-        ]);
-
         for (let bean of hourlyStatBeans) {
             let data = {
                 up: bean.up,
                 down: bean.down,
                 avgPing: bean.ping,
-                minPing: bean.pingMin,
-                maxPing: bean.pingMax,
+                minPing: bean.ping_min,
+                maxPing: bean.ping_max,
             };
 
             if (bean.extras != null) {
@@ -168,19 +218,13 @@ class UptimeCalculator {
             this.hourlyUptimeDataList.push(bean.timestamp, data);
         }
 
-        // Load daily data from database (recent 365 days only)
-        let dailyStatBeans = await R.find("stat_daily", " monitor_id = ? AND timestamp > ? ORDER BY timestamp", [
-            monitorID,
-            this.getDailyKey(now.subtract(365, "day")),
-        ]);
-
         for (let bean of dailyStatBeans) {
             let data = {
                 up: bean.up,
                 down: bean.down,
                 avgPing: bean.ping,
-                minPing: bean.pingMin,
-                maxPing: bean.pingMax,
+                minPing: bean.ping_min,
+                maxPing: bean.ping_max,
             };
 
             if (bean.extras != null) {
@@ -352,16 +396,27 @@ class UptimeCalculator {
         if (!this.migrationMode) {
             // Remove the old data
             // TODO: Improvement: Convert it to a job?
-            log.debug("uptime-calc", "Remove old data");
-            await R.exec("DELETE FROM stat_minutely WHERE monitor_id = ? AND timestamp < ?", [
-                this.monitorID,
-                this.getMinutelyKey(currentDate.subtract(this.statMinutelyKeepHour, "hour")),
-            ]);
+            const minutelyCutoff = this.getMinutelyKey(currentDate.subtract(this.statMinutelyKeepHour, "hour"));
+            const hourlyCutoff = this.getHourlyKey(currentDate.subtract(this.statHourlyKeepDay, "day"));
 
-            await R.exec("DELETE FROM stat_hourly WHERE monitor_id = ? AND timestamp < ?", [
-                this.monitorID,
-                this.getHourlyKey(currentDate.subtract(this.statHourlyKeepDay, "day")),
-            ]);
+            // Only run the cleanup deletes once per bucket rollover instead of on every heartbeat tick
+            if (this.lastMinutelyCleanupKey !== divisionKey) {
+                log.debug("uptime-calc", "Remove old minutely data");
+                await R.exec("DELETE FROM stat_minutely WHERE monitor_id = ? AND timestamp < ?", [
+                    this.monitorID,
+                    minutelyCutoff,
+                ]);
+                this.lastMinutelyCleanupKey = divisionKey;
+            }
+
+            if (this.lastHourlyCleanupKey !== hourlyKey) {
+                log.debug("uptime-calc", "Remove old hourly data");
+                await R.exec("DELETE FROM stat_hourly WHERE monitor_id = ? AND timestamp < ?", [
+                    this.monitorID,
+                    hourlyCutoff,
+                ]);
+                this.lastHourlyCleanupKey = hourlyKey;
+            }
         }
 
         return date;

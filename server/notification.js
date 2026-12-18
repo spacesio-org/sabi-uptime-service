@@ -286,17 +286,18 @@ async function applyNotificationEveryMonitor(notificationID, userID) {
         userID
     ]);
 
-    for (let i = 0; i < monitors.length; i++) {
-        let checkNotification = await R.findOne("monitor_notification", " monitor_id = ? AND notification_id = ? ", [
-            monitors[i].id,
-            notificationID,
-        ]);
+    // Load the existing links once instead of one existence query per monitor
+    const linkedMonitorIDs = new Set((await R.getCol("SELECT monitor_id FROM monitor_notification WHERE notification_id = ?", [
+        notificationID,
+    ])).map(Number));
 
-        if (! checkNotification) {
+    for (let i = 0; i < monitors.length; i++) {
+        if (! linkedMonitorIDs.has(Number(monitors[i].id))) {
             let relation = R.dispense("monitor_notification");
             relation.monitor_id = monitors[i].id;
             relation.notification_id = notificationID;
             await R.store(relation);
+            linkedMonitorIDs.add(Number(monitors[i].id));
         }
     }
 }

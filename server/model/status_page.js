@@ -109,7 +109,8 @@ class StatusPage extends BeanModel {
      * - the time of its latest important (status change) heartbeat, when that beat is DOWN (batched, one
      *   bounded `LIMIT 1` branch per monitor on monitor_important_time_index, UNION ALL per 200 monitors);
      * - otherwise (events cleared, or the change beat purged by retention) the oldest beat after its latest
-     *   non-DOWN beat, which also stays the same for the whole outage.
+     *   non-DOWN beat. This stays the same for the outage until retention deletes the outage's first beats;
+     *   from then on it moves with the oldest retained beat.
      * @param {number[]} monitorIDs IDs of DOWN monitors
      * @returns {Promise<Map<number, string>>} Down-since time per monitor ID (absent when unknown)
      */
@@ -138,13 +139,19 @@ class StatusPage extends BeanModel {
             if (result.has(monitorID)) {
                 continue;
             }
-            const time = await R.getCell(`
-                SELECT MIN(time) FROM heartbeat
-                WHERE monitor_id = ?
-                  AND time > COALESCE((SELECT MAX(time) FROM heartbeat WHERE monitor_id = ? AND status <> ?), '')
-            `, [ monitorID, monitorID, DOWN ]);
-            if (time) {
-                result.set(monitorID, time);
+            // Both reads walk monitor_time_index and stop at the first match (no full-history scan):
+            // the latest non-DOWN beat, then the first beat after it
+            const lastNotDown = await R.getRow(`
+                SELECT time FROM heartbeat
+                WHERE monitor_id = ? AND status <> ?
+                ORDER BY time DESC
+                LIMIT 1
+            `, [ monitorID, DOWN ]);
+            const first = lastNotDown
+                ? await R.getRow("SELECT time FROM heartbeat WHERE monitor_id = ? AND time > ? ORDER BY time ASC LIMIT 1", [ monitorID, lastNotDown.time ])
+                : await R.getRow("SELECT time FROM heartbeat WHERE monitor_id = ? ORDER BY time ASC LIMIT 1", [ monitorID ]);
+            if (first) {
+                result.set(monitorID, first.time);
             }
         }
         return result;

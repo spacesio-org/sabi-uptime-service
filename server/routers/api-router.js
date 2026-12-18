@@ -460,14 +460,14 @@ router.get("/api/badge/:id/cert-exp", cache("5 minutes"), async (request, respon
             ]);
 
             // A missing, empty or malformed row (parseTlsInfoJSON returns null) is "No/Bad Cert", not an error
-            const tlsInfo = tlsInfoBean ? Monitor.parseTlsInfoJSON(tlsInfoBean.info_json) : null;
+            const parsed = tlsInfoBean ? Monitor.parseTlsInfoJSON(tlsInfoBean.info_json) : null;
+            const tlsInfo = parsed && typeof parsed === "object" ? parsed : null;
 
-            if (!tlsInfo) {
+            if (!tlsInfo || (tlsInfo.valid && tlsInfo.certInfo?.daysRemaining === undefined)) {
                 // return a "No/Bad Cert" badge in naColor (grey), if no cert saved (does not save bad certs?)
                 badgeValues.message = "No/Bad Cert";
                 badgeValues.color = badgeConstants.naColor;
             } else {
-
                 if (!tlsInfo.valid) {
                     // return a "Bad Cert" badge in naColor (grey), when cert is not valid
                     badgeValues.message = "Bad Cert";

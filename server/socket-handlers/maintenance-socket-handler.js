@@ -8,6 +8,23 @@ const { checkMonitorOwner } = require("../client");
 const server = UptimeKumaServer.getInstance();
 
 /**
+ * Throw unless the maintenance belongs to the user
+ * @param {number} userID ID of the logged-in user
+ * @param {number} maintenanceID Maintenance ID
+ * @returns {Promise<void>}
+ * @throws {Error} When the user does not own the maintenance (or it does not exist)
+ */
+async function checkMaintenanceOwner(userID, maintenanceID) {
+    const row = await R.getRow("SELECT id FROM maintenance WHERE id = ? AND user_id = ?", [
+        maintenanceID,
+        userID,
+    ]);
+    if (!row) {
+        throw new Error("Permission denied.");
+    }
+}
+
+/**
  * Handlers for Maintenance
  * @param {Socket} socket Socket.io instance
  * @returns {void}
@@ -82,13 +99,7 @@ module.exports.maintenanceSocketHandler = (socket) => {
             checkLogin(socket);
 
             // Only the user's own maintenance and monitors (any maintenance's links could be replaced before)
-            const ownMaintenance = await R.getRow("SELECT id FROM maintenance WHERE id = ? AND user_id = ?", [
-                maintenanceID,
-                socket.userID,
-            ]);
-            if (!ownMaintenance) {
-                throw new Error("Permission denied.");
-            }
+            await checkMaintenanceOwner(socket.userID, maintenanceID);
             for (const monitor of monitors) {
                 await checkMonitorOwner(socket.userID, monitor.id);
             }
@@ -127,6 +138,8 @@ module.exports.maintenanceSocketHandler = (socket) => {
     socket.on("addMaintenanceStatusPage", async (maintenanceID, statusPages, callback) => {
         try {
             checkLogin(socket);
+            // Only the user's own maintenance
+            await checkMaintenanceOwner(socket.userID, maintenanceID);
 
             await R.exec("DELETE FROM maintenance_status_page WHERE maintenance_id = ?", [
                 maintenanceID
@@ -201,6 +214,8 @@ module.exports.maintenanceSocketHandler = (socket) => {
     socket.on("getMonitorMaintenance", async (maintenanceID, callback) => {
         try {
             checkLogin(socket);
+            // Only the user's own maintenance
+            await checkMaintenanceOwner(socket.userID, maintenanceID);
 
             log.debug("maintenance", `Get Monitors for Maintenance: ${maintenanceID} User ID: ${socket.userID}`);
 
@@ -225,6 +240,8 @@ module.exports.maintenanceSocketHandler = (socket) => {
     socket.on("getMaintenanceStatusPage", async (maintenanceID, callback) => {
         try {
             checkLogin(socket);
+            // Only the user's own maintenance
+            await checkMaintenanceOwner(socket.userID, maintenanceID);
 
             log.debug("maintenance", `Get Status Pages for Maintenance: ${maintenanceID} User ID: ${socket.userID}`);
 
@@ -249,6 +266,8 @@ module.exports.maintenanceSocketHandler = (socket) => {
     socket.on("deleteMaintenance", async (maintenanceID, callback) => {
         try {
             checkLogin(socket);
+            // Only the user's own maintenance
+            await checkMaintenanceOwner(socket.userID, maintenanceID);
 
             log.debug("maintenance", `Delete Maintenance: ${maintenanceID} User ID: ${socket.userID}`);
 
@@ -283,6 +302,8 @@ module.exports.maintenanceSocketHandler = (socket) => {
     socket.on("pauseMaintenance", async (maintenanceID, callback) => {
         try {
             checkLogin(socket);
+            // Only the user's own maintenance
+            await checkMaintenanceOwner(socket.userID, maintenanceID);
 
             log.debug("maintenance", `Pause Maintenance: ${maintenanceID} User ID: ${socket.userID}`);
 
@@ -317,6 +338,8 @@ module.exports.maintenanceSocketHandler = (socket) => {
     socket.on("resumeMaintenance", async (maintenanceID, callback) => {
         try {
             checkLogin(socket);
+            // Only the user's own maintenance
+            await checkMaintenanceOwner(socket.userID, maintenanceID);
 
             log.debug("maintenance", `Resume Maintenance: ${maintenanceID} User ID: ${socket.userID}`);
 

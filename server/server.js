@@ -742,7 +742,7 @@ let needSetup = false;
 
                 // The parent group must be one of the user's own monitors
                 if (monitor.parent != null) {
-                    await checkMonitorOwner(socket.userID, monitor.parent);
+                    await checkParentGroup(socket.userID, monitor.parent);
                 }
 
                 bean.import(monitor);
@@ -793,17 +793,18 @@ let needSetup = false;
                 }
 
                 // Check if Parent is Descendant (would cause endless loop)
-                if (monitor.parent !== null) {
+                if (monitor.parent != null) {
                     // A monitor cannot be its own parent (a one-monitor cycle)
                     if (Number(monitor.parent) === Number(monitor.id)) {
                         throw new Error("Invalid Monitor Group");
                     }
+                    // Compared as numbers: a parent sent as a string skipped this check
                     const childIDs = await Monitor.getAllChildrenIDs(monitor.id);
-                    if (childIDs.includes(monitor.parent)) {
+                    if (childIDs.map(Number).includes(Number(monitor.parent))) {
                         throw new Error("Invalid Monitor Group");
                     }
                     // The parent group must be one of the user's own monitors
-                    await checkMonitorOwner(socket.userID, monitor.parent);
+                    await checkParentGroup(socket.userID, monitor.parent);
                 }
 
                 // Remove children if monitor type has changed (from group to non-group)
@@ -1562,7 +1563,12 @@ let needSetup = false;
                 // Restart the user's monitors to reset the stats (restartMonitor rejects other users' monitors)
                 for (let monitorID in server.monitorList) {
                     if (server.monitorList[monitorID].user_id === socket.userID) {
-                        await restartMonitor(socket.userID, monitorID);
+                        // One failing restart (e.g. deleted meanwhile) must not leave the others stopped
+                        try {
+                            await restartMonitor(socket.userID, monitorID);
+                        } catch (e) {
+                            log.error("manage", `Cannot restart monitor ${monitorID} after clearing statistics: ${e.message}`);
+                        }
                     }
                 }
 
@@ -1656,6 +1662,21 @@ async function updateMonitorNotification(monitorID, notificationIDList) {
             relation.notification_id = notificationID;
             await R.store(relation);
         }
+    }
+}
+
+/**
+ * Check that a monitor's parent group is one of the user's own monitors
+ * @param {number} userID ID of the logged-in user
+ * @param {number} parentID Parent monitor ID
+ * @returns {Promise<void>}
+ * @throws {Error} "Invalid Monitor Group" when it is not
+ */
+async function checkParentGroup(userID, parentID) {
+    try {
+        await checkMonitorOwner(userID, parentID);
+    } catch (e) {
+        throw new Error("Invalid Monitor Group");
     }
 }
 

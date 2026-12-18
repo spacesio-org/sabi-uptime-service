@@ -690,6 +690,12 @@ test("cert-exp badge: an empty or malformed TLS info row gives the No/Bad Cert b
     const res = await getFromApiRouter(`/api/badge/${m}/cert-exp`);
     assert.strictEqual(res.status, 200);
     assert.match(res.body, /No\/Bad Cert/);
+    for (const infoJSON of [ "{\"valid\":true}", "1", "null" ]) {
+        await R.knex("monitor_tls_info").where({ monitor_id: m }).update({ info_json: infoJSON });
+        const other = await getFromApiRouter(`/api/badge/${m}/cert-exp?x=${encodeURIComponent(infoJSON)}`);
+        assert.strictEqual(other.status, 200, infoJSON);
+        assert.match(other.body, /No\/Bad Cert/, infoJSON);
+    }
 });
 
 test("security: clearStatistics, addMonitorMaintenance and monitor parent only touch the user's own data", async () => {
@@ -738,14 +744,34 @@ test("security: clearStatistics, addMonitorMaintenance and monitor parent only t
     assert.strictEqual((await call(myMaintenance, [{ id: mine }])).ok, true);
     assert.deepStrictEqual(await R.getCol("SELECT monitor_id FROM monitor_maintenance WHERE maintenance_id = ?", [ myMaintenance ]), [ mine ]);
 
+    // The other maintenance handlers reject another user's maintenance (and do not stop it)
+    let stopped = false;
+    fakeServer.maintenanceList = { [theirMaintenance]: { stop: () => {
+        stopped = true;
+    } } };
+    try {
+        for (const event of [ "addMaintenanceStatusPage", "getMonitorMaintenance", "getMaintenanceStatusPage", "deleteMaintenance", "pauseMaintenance", "resumeMaintenance" ]) {
+            const args = event === "addMaintenanceStatusPage" ? [ theirMaintenance, []] : [ theirMaintenance ];
+            const res = await new Promise(resolve => handlers[event](...args, resolve));
+            assert.deepStrictEqual(res, { ok: false,
+                msg: "Permission denied." }, event);
+        }
+    } finally {
+        fakeServer.maintenanceList = {};
+    }
+    assert.strictEqual(stopped, false);
+    assert.strictEqual(await R.getCell("SELECT COUNT(*) FROM maintenance WHERE id = ?", [ theirMaintenance ]), 1);
+
     // add / editMonitor parent checks (server.js handlers, not loadable in a unit test)
     const source = require("fs").readFileSync(path.join(ROOT, "server/server.js"), "utf8");
     const body = (event) => {
         const start = source.indexOf(`socket.on("${event}"`);
         return source.slice(start, source.indexOf("socket.on(", start + 10));
     };
-    assert.match(body("add"), /checkMonitorOwner\(socket\.userID, monitor\.parent\)/);
+    assert.match(body("add"), /checkParentGroup\(socket\.userID, monitor\.parent\)/);
     assert.match(body("editMonitor"), /Number\(monitor\.parent\) === Number\(monitor\.id\)/);
-    assert.match(body("editMonitor"), /checkMonitorOwner\(socket\.userID, monitor\.parent\)/);
+    assert.match(body("editMonitor"), /checkParentGroup\(socket\.userID, monitor\.parent\)/);
+    assert.match(body("editMonitor"), /monitor\.parent != null/);
+    assert.match(body("editMonitor"), /childIDs\.map\(Number\)\.includes\(Number\(monitor\.parent\)\)/);
     assert.match(body("clearStatistics"), /clearStatistics\(socket\.userID\)/);
 });

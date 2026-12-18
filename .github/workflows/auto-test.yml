@@ -79,6 +79,9 @@ jobs:
   e2e-test:
     needs: [ ]
     runs-on: ubuntu-24.04-arm
+    # Fail instead of staying "pending" for 6 hours: `npx playwright install` (Playwright 1.39) hangs
+    # after the Chromium download on Node 26. Fix: upgrade @playwright/test (see PR #19 "CI").
+    timeout-minutes: 30
     steps:
     - run: git config --global core.autocrlf false  # Mainly for Windows
     - uses: actions/checkout@v4

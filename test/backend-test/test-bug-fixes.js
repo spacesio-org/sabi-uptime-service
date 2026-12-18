@@ -464,14 +464,17 @@ test("getMonitor: the single-monitor JSON has the full pathName and is scoped to
     assert.deepStrictEqual(old.paths.get(child), [ "gm-parent", undefined ], "documents the old bug");
 });
 
-test("certificate notification: overlapping checks of one monitor send it once (claim before send)", async () => {
+test("certificate notification: overlapping checks of one monitor send it once", async () => {
     const { Notification } = require("../../server/notification");
     const id = await insertMonitor({ name: "cert-claim" });
     const notificationList = [{ name: "n",
         config: JSON.stringify({ type: "dummy" }) }];
     const sent = [];
     const originalSend = Notification.send;
+    const historyDuringSend = [];
     Notification.send = async (config, msg) => {
+        // The history row is written only after a successful send, so a crash mid-send is retried later
+        historyDuringSend.push(await R.getCell("SELECT COUNT(*) FROM notification_sent_history WHERE monitor_id = ?", [ id ]));
         // The send is a network call: let the other check run meanwhile
         await new Promise(resolve => setTimeout(resolve, 20));
         sent.push(msg);
@@ -488,6 +491,17 @@ test("certificate notification: overlapping checks of one monitor send it once (
         // Old code: both sent, then the second INSERT failed on UNIQUE(type, monitor_id, days)
         assert.deepStrictEqual(results.map(r => r.status), [ "fulfilled", "fulfilled" ]);
         assert.strictEqual(sent.length, 1);
+        assert.deepStrictEqual(historyDuringSend, [ 0 ]);
+        assert.deepStrictEqual(await R.getCol("SELECT days FROM notification_sent_history WHERE monitor_id = ?", [ id ]), [ 7 ]);
+
+        // A check for a larger threshold while the 7-day notification is in flight (stale empty snapshot)
+        await R.exec("DELETE FROM notification_sent_history WHERE monitor_id = ?", [ id ]);
+        sent.length = 0;
+        await Promise.all([
+            replaced.sendCertNotificationByTargetDays("leaf", "server", 5, 7, notificationList, []),
+            new Promise(resolve => setTimeout(resolve, 5)).then(() => live.sendCertNotificationByTargetDays("leaf", "server", 5, 14, notificationList, [])),
+        ]);
+        assert.strictEqual(sent.length, 1);
         assert.deepStrictEqual(await R.getCol("SELECT days FROM notification_sent_history WHERE monitor_id = ?", [ id ]), [ 7 ]);
 
         // Already sent: nothing more
@@ -498,7 +512,7 @@ test("certificate notification: overlapping checks of one monitor send it once (
     }
 });
 
-test("certificate notification: a failed send releases the claim, a smaller sent threshold covers larger ones", async () => {
+test("certificate notification: a failed send leaves no history (retried later), a sent smaller threshold covers larger ones", async () => {
     const { Notification } = require("../../server/notification");
     const id = await insertMonitor({ name: "cert-release" });
     const monitor = await R.findOne("monitor", " id = ? ", [ id ]);
@@ -523,8 +537,8 @@ test("certificate notification: a failed send releases the claim, a smaller sent
         assert.strictEqual(sent.length, 1);
         assert.deepStrictEqual(await R.getCol("SELECT days FROM notification_sent_history WHERE monitor_id = ?", [ id ]), [ 7 ]);
 
-        // A concurrent check with a stale (empty) history snapshot for the 14-day threshold:
-        // the 7-day row covers it, so its claim is withdrawn and nothing is sent
+        // A check whose history snapshot was loaded before the 7-day row was written (stale, empty):
+        // the re-check right before sending sees the row, so nothing is sent
         await monitor.sendCertNotificationByTargetDays("leaf", "server", 5, 14, notificationList, []);
         assert.strictEqual(sent.length, 1);
         assert.deepStrictEqual(await R.getCol("SELECT days FROM notification_sent_history WHERE monitor_id = ?", [ id ]), [ 7 ]);
@@ -571,4 +585,47 @@ test("index migration: creates the missing indexes, skips covered ones, the plan
     assert.ok(!tlsIndexes.includes("monitor_tls_info_monitor_id_index"));
     await R.knex.raw("DROP INDEX legacy_tls_monitor");
     await migration.up(R.knex);
+});
+
+test("security: chart data, clear events / heartbeats and delete only act on the user's own monitor", async () => {
+    const { checkMonitorOwner, clearEvents, clearHeartbeats } = require("../../server/client");
+    const mine = await insertMonitor({ name: "own-mine",
+        user_id: 1 });
+    const theirs = await insertMonitor({ name: "own-theirs",
+        user_id: 2 });
+    await insertBeat(theirs, { important: 1,
+        msg: "their event" });
+    await insertBeat(mine, { important: 1,
+        msg: "my event" });
+
+    await checkMonitorOwner(1, mine);
+    await assert.rejects(checkMonitorOwner(1, theirs), /You do not own this monitor/);
+    await assert.rejects(checkMonitorOwner(1, 987654321), /You do not own this monitor/);
+
+    await assert.rejects(clearEvents(1, theirs), /You do not own this monitor/);
+    await assert.rejects(clearHeartbeats(1, theirs), /You do not own this monitor/);
+    assert.deepStrictEqual(await R.getAll("SELECT msg, important FROM heartbeat WHERE monitor_id = ?", [ theirs ]), [{ msg: "their event",
+        important: 1 }]);
+
+    // Unchanged for the owner
+    await clearEvents(1, mine);
+    assert.deepStrictEqual(await R.getAll("SELECT msg, important FROM heartbeat WHERE monitor_id = ?", [ mine ]), [{ msg: "",
+        important: 0 }]);
+    await clearHeartbeats(1, mine);
+    assert.strictEqual(await R.getCell("SELECT COUNT(*) FROM heartbeat WHERE monitor_id = ?", [ mine ]), 0);
+
+    // getMonitorChartData uses the same check before loading the calculator
+    const { chartSocketHandler } = require("../../server/socket-handlers/chart-socket-handler");
+    const handlers = {};
+    chartSocketHandler({ userID: 1,
+        on: (event, fn) => {
+            handlers[event] = fn;
+        } });
+    const chart = await new Promise(resolve => handlers.getMonitorChartData(theirs, 24, resolve));
+    assert.deepStrictEqual(chart, { ok: false,
+        msg: "You do not own this monitor." });
+    const own = await new Promise(resolve => handlers.getMonitorChartData(mine, 24, resolve));
+    assert.strictEqual(own.ok, true);
+    const { UptimeCalculator } = require("../../server/uptime-calculator");
+    await UptimeCalculator.remove(mine);
 });

@@ -51,6 +51,13 @@ function isUniqueViolation(error) {
 }
 
 /**
+ * Certificate notification thresholds (days) currently being sent, per monitor ID.
+ * Shared by every Monitor instance of this process, so overlapping checks of one monitor send once.
+ * @type {Map<number, Set<number>>}
+ */
+const certNotificationsInFlight = new Map();
+
+/**
  * Max IDs per `IN (...)` list. SQLite's default SQLITE_MAX_VARIABLE_NUMBER is 999 on older builds.
  */
 const IN_LIST_CHUNK_SIZE = 500;
@@ -1569,84 +1576,77 @@ class Monitor extends BeanModel {
             return;
         }
 
-        // Claim the notification in the database before sending, so two overlapping checks of the same
-        // monitor (e.g. the replaced and the live instance during restartMonitor) cannot both send it.
-        // Previously both passed the "already sent" check, both sent, and the second INSERT then failed.
-        if (!await this.claimCertNotification(targetDays)) {
-            log.debug("monitor", "Certificate notification claimed by another check, no need to send again");
-            if (sentDays) {
-                sentDays.push(targetDays);
-            }
+        // Two overlapping checks of the same monitor (the replaced and the live instance during
+        // restartMonitor) used to both pass the "already sent" check above and both send; the second
+        // INSERT then failed on UNIQUE(type, monitor_id, days). Now:
+        // 1. A notification being sent for a threshold <= targetDays counts as sent. Check-and-mark is
+        //    synchronous (no await in between), so it is atomic in this single process.
+        // 2. After marking, the history is re-read: another check may have finished (INSERT done, mark
+        //    removed) after this check's history snapshot was loaded.
+        // The history row is still written only after a successful send, so a crash or a failure of every
+        // provider means the next check retries (as before).
+        let inFlight = certNotificationsInFlight.get(this.id);
+        if (inFlight && [ ...inFlight ].some(days => days <= targetDays)) {
+            log.debug("monitor", "Certificate notification is being sent by another check, no need to send again");
             return;
         }
-
-        let sent = false;
-        log.debug("monitor", "Send certificate notification");
-
-        for (let notification of notificationList) {
-            try {
-                log.debug("monitor", "Sending to " + notification.name);
-                await Notification.send(JSON.parse(notification.config), `[${this.name}][${this.url}] ${certType} certificate ${certCN} will expire in ${daysRemaining} days`);
-                sent = true;
-            } catch (e) {
-                log.error("monitor", "Cannot send cert notification to " + notification.name);
-                log.error("monitor", e);
-            }
+        if (!inFlight) {
+            inFlight = new Set();
+            certNotificationsInFlight.set(this.id, inFlight);
         }
+        inFlight.add(targetDays);
 
-        if (sent) {
-            if (sentDays) {
-                sentDays.push(targetDays);
-            }
-        } else {
-            // Nothing was sent: release the claim so a later check retries, as before (no history row)
-            await R.exec("DELETE FROM notification_sent_history WHERE type = ? AND monitor_id = ? AND days = ?", [
-                "certificate",
-                this.id,
-                targetDays,
-            ]);
-        }
-    }
-
-    /**
-     * Atomically claim the certificate notification for `targetDays`.
-     *
-     * The INSERT relies on the UNIQUE (type, monitor_id, days) constraint of notification_sent_history, so only
-     * one of several concurrent checks gets the row for the same `targetDays`. A claim for a smaller `days`
-     * also covers this one (the "already sent" check is `days <= targetDays`), so after inserting, the claim is
-     * kept only if no smaller `days` row exists; otherwise it is withdrawn. Of concurrent claims for different
-     * thresholds, exactly the smallest one survives.
-     * @param {number} targetDays Days threshold to claim
-     * @returns {Promise<boolean>} True when this check owns the notification and must send it
-     */
-    async claimCertNotification(targetDays) {
         try {
-            await R.exec("INSERT INTO notification_sent_history (type, monitor_id, days) VALUES(?, ?, ?)", [
-                "certificate",
+            const sentMeanwhile = await R.getRow("SELECT id FROM notification_sent_history WHERE monitor_id = ? AND type = ? AND days <= ?", [
                 this.id,
+                "certificate",
                 targetDays,
             ]);
-        } catch (e) {
-            if (isUniqueViolation(e)) {
-                return false;
+            if (sentMeanwhile) {
+                log.debug("monitor", "Certificate notification sent by another check, no need to send again");
+                if (sentDays) {
+                    sentDays.push(targetDays);
+                }
+                return;
             }
-            throw e;
-        }
 
-        const covered = await R.getRow("SELECT id FROM notification_sent_history WHERE type = ? AND monitor_id = ? AND days < ?", [
-            "certificate",
-            this.id,
-            targetDays,
-        ]);
-        if (covered) {
-            await R.exec("DELETE FROM notification_sent_history WHERE type = ? AND monitor_id = ? AND days = ?", [
-                "certificate",
-                this.id,
-                targetDays,
-            ]);
-            return false;
+            let sent = false;
+            log.debug("monitor", "Send certificate notification");
+
+            for (let notification of notificationList) {
+                try {
+                    log.debug("monitor", "Sending to " + notification.name);
+                    await Notification.send(JSON.parse(notification.config), `[${this.name}][${this.url}] ${certType} certificate ${certCN} will expire in ${daysRemaining} days`);
+                    sent = true;
+                } catch (e) {
+                    log.error("monitor", "Cannot send cert notification to " + notification.name);
+                    log.error("monitor", e);
+                }
+            }
+
+            if (sent) {
+                try {
+                    await R.exec("INSERT INTO notification_sent_history (type, monitor_id, days) VALUES(?, ?, ?)", [
+                        "certificate",
+                        this.id,
+                        targetDays,
+                    ]);
+                } catch (e) {
+                    // Already recorded (e.g. by another process on the same database): nothing to do
+                    if (!isUniqueViolation(e)) {
+                        throw e;
+                    }
+                }
+                if (sentDays) {
+                    sentDays.push(targetDays);
+                }
+            }
+        } finally {
+            inFlight.delete(targetDays);
+            if (inFlight.size === 0 && certNotificationsInFlight.get(this.id) === inFlight) {
+                certNotificationsInFlight.delete(this.id);
+            }
         }
-        return true;
     }
 
     /**

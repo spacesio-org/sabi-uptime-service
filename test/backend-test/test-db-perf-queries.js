@@ -784,7 +784,8 @@ test("checkCertExpiryNotifications sends the same notifications with one sent-hi
         return "ok";
     };
 
-    // The "already sent" checks only (the claim taken before each send is counted separately)
+    // The "already sent" checks only (the re-check right before each send, `WHERE monitor_id = ? AND type = ?`,
+    // guards overlapping checks and is not counted here)
     const sentCheckSQL = /notification_sent_history WHERE type = \? AND monitor_id = \?( AND days <= \?)?$/;
     const runScenario = async (name, useBatch, existingDays) => {
         const id = await insertMonitor({ name });

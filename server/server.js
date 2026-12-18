@@ -133,7 +133,7 @@ const twoFAVerifyOptions = {
 const testMode = !!args["test"] || false;
 
 // Must be after io instantiation
-const { sendNotificationList, sendHeartbeatList, sendHeartbeatListBatch, getImportantHeartbeatListCount, getImportantHeartbeatListPaged, getMonitorBeats, checkMonitorOwner, clearEvents, clearHeartbeats, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
+const { sendNotificationList, sendHeartbeatList, sendHeartbeatListBatch, getImportantHeartbeatListCount, getImportantHeartbeatListPaged, getMonitorBeats, checkMonitorOwner, clearEvents, clearHeartbeats, clearStatistics, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
 const { statusPageSocketHandler } = require("./socket-handlers/status-page-socket-handler");
 const { databaseSocketHandler } = require("./socket-handlers/database-socket-handler");
 const { remoteBrowserSocketHandler } = require("./socket-handlers/remote-browser-socket-handler");
@@ -740,6 +740,11 @@ let needSetup = false;
                     }
                 }
 
+                // The parent group must be one of the user's own monitors
+                if (monitor.parent != null) {
+                    await checkMonitorOwner(socket.userID, monitor.parent);
+                }
+
                 bean.import(monitor);
                 bean.user_id = socket.userID;
 
@@ -789,10 +794,16 @@ let needSetup = false;
 
                 // Check if Parent is Descendant (would cause endless loop)
                 if (monitor.parent !== null) {
+                    // A monitor cannot be its own parent (a one-monitor cycle)
+                    if (Number(monitor.parent) === Number(monitor.id)) {
+                        throw new Error("Invalid Monitor Group");
+                    }
                     const childIDs = await Monitor.getAllChildrenIDs(monitor.id);
                     if (childIDs.includes(monitor.parent)) {
                         throw new Error("Invalid Monitor Group");
                     }
+                    // The parent group must be one of the user's own monitors
+                    await checkMonitorOwner(socket.userID, monitor.parent);
                 }
 
                 // Remove children if monitor type has changed (from group to non-group)
@@ -1545,14 +1556,14 @@ let needSetup = false;
 
                 log.info("manage", `Clear Statistics User ID: ${socket.userID}`);
 
-                await R.exec("DELETE FROM heartbeat");
-                await R.exec("DELETE FROM stat_daily");
-                await R.exec("DELETE FROM stat_hourly");
-                await R.exec("DELETE FROM stat_minutely");
+                // Only the user's own monitors (this deleted every user's heartbeats and statistics)
+                await clearStatistics(socket.userID);
 
-                // Restart all monitors to reset the stats
+                // Restart the user's monitors to reset the stats (restartMonitor rejects other users' monitors)
                 for (let monitorID in server.monitorList) {
-                    await restartMonitor(socket.userID, monitorID);
+                    if (server.monitorList[monitorID].user_id === socket.userID) {
+                        await restartMonitor(socket.userID, monitorID);
+                    }
                 }
 
                 callback({

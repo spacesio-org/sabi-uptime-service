@@ -1,3 +1,5 @@
+const dayjs = require("dayjs");
+dayjs.extend(require("dayjs/plugin/utc"));
 const { BeanModel } = require("redbean-node/dist/bean-model");
 const { R } = require("redbean-node");
 const cheerio = require("cheerio");
@@ -94,7 +96,8 @@ class StatusPage extends BeanModel {
                 // One stable item per outage: monitor id + down-since time. (`monitorID` does not exist on
                 // these objects, which left every item without a <guid>.)
                 id: `${heartbeat.id}-${since}`,
-                date: new Date(since),
+                // Heartbeat times are stored in UTC ("YYYY-MM-DD HH:mm:ss"); new Date() read them as server-local time
+                date: dayjs.utc(since).toDate(),
             });
         });
 
@@ -102,23 +105,46 @@ class StatusPage extends BeanModel {
     }
 
     /**
-     * Time each monitor went down: the time of its latest important (status change) heartbeat, when that
-     * beat is DOWN. Only called for the DOWN monitors of an RSS feed; each lookup is a bounded read on
-     * monitor_important_time_index.
-     * @param {number[]} monitorIDs Monitor IDs
+     * Time each monitor went down:
+     * - the time of its latest important (status change) heartbeat, when that beat is DOWN (batched, one
+     *   bounded `LIMIT 1` branch per monitor on monitor_important_time_index, UNION ALL per 200 monitors);
+     * - otherwise (events cleared, or the change beat purged by retention) the oldest beat after its latest
+     *   non-DOWN beat, which also stays the same for the whole outage.
+     * @param {number[]} monitorIDs IDs of DOWN monitors
      * @returns {Promise<Map<number, string>>} Down-since time per monitor ID (absent when unknown)
      */
     static async getDownSince(monitorIDs) {
         const result = new Map();
-        for (const monitorID of new Set(monitorIDs.map(Number))) {
-            const row = await R.getRow(`
-                SELECT status, time FROM heartbeat
-                WHERE monitor_id = ? AND important = 1
-                ORDER BY time DESC
-                LIMIT 1
-            `, [ monitorID ]);
-            if (row && row.status === DOWN) {
-                result.set(monitorID, row.time);
+        const uniqueIDs = [ ...new Set(monitorIDs.map(Number)) ].filter(id => Number.isInteger(id));
+
+        for (let i = 0; i < uniqueIDs.length; i += 200) {
+            const chunk = uniqueIDs.slice(i, i + 200);
+            const sql = chunk.map((_, index) => `
+                SELECT * FROM (
+                    SELECT monitor_id, status, time FROM heartbeat
+                    WHERE monitor_id = ? AND important = 1
+                    ORDER BY time DESC
+                    LIMIT 1
+                ) AS latest_important_${index}
+            `).join(" UNION ALL ");
+            for (const row of await R.getAll(sql, chunk)) {
+                if (row.status === DOWN) {
+                    result.set(Number(row.monitor_id), row.time);
+                }
+            }
+        }
+
+        for (const monitorID of uniqueIDs) {
+            if (result.has(monitorID)) {
+                continue;
+            }
+            const time = await R.getCell(`
+                SELECT MIN(time) FROM heartbeat
+                WHERE monitor_id = ?
+                  AND time > COALESCE((SELECT MAX(time) FROM heartbeat WHERE monitor_id = ? AND status <> ?), '')
+            `, [ monitorID, monitorID, DOWN ]);
+            if (time) {
+                result.set(monitorID, time);
             }
         }
         return result;

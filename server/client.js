@@ -135,12 +135,6 @@ async function sendImportantHeartbeatList(socket, monitorID, toUser = false, ove
 }
 
 /**
- * SQL condition limiting heartbeat rows to monitors owned by a user.
- * Every user-facing heartbeat read must include it so a user can never read another user's heartbeats.
- */
-const OWNED_MONITOR_CONDITION = "monitor_id IN (SELECT id FROM monitor WHERE user_id = ?)";
-
-/**
  * Throw unless the monitor belongs to the user
  * @param {number} userID ID of the logged-in user
  * @param {number} monitorID Monitor ID
@@ -183,6 +177,29 @@ async function clearHeartbeats(userID, monitorID) {
     await R.exec("DELETE FROM heartbeat WHERE monitor_id = ?", [
         monitorID
     ]);
+}
+
+/**
+ * SQL condition limiting heartbeat rows to monitors owned by a user.
+ * Every user-facing heartbeat read must include it so a user can never read another user's heartbeats.
+ */
+const OWNED_MONITOR_CONDITION = "monitor_id IN (SELECT id FROM monitor WHERE user_id = ?)";
+
+/**
+ * Delete the heartbeats and uptime statistics of every monitor owned by the user, and drop their
+ * in-memory uptime calculators so they reload the (now empty) statistics
+ * @param {number} userID ID of the logged-in user
+ * @returns {Promise<void>}
+ */
+async function clearStatistics(userID) {
+    const monitorIDs = await R.getCol("SELECT id FROM monitor WHERE user_id = ?", [ userID ]);
+    for (const table of [ "heartbeat", "stat_daily", "stat_hourly", "stat_minutely" ]) {
+        await R.exec(`DELETE FROM ${table} WHERE ${OWNED_MONITOR_CONDITION}`, [ userID ]);
+    }
+    const { UptimeCalculator } = require("./uptime-calculator");
+    for (const monitorID of monitorIDs) {
+        await UptimeCalculator.remove(monitorID);
+    }
 }
 
 /**
@@ -427,6 +444,7 @@ module.exports = {
     checkMonitorOwner,
     clearEvents,
     clearHeartbeats,
+    clearStatistics,
     sendProxyList,
     sendAPIKeyList,
     sendInfo,

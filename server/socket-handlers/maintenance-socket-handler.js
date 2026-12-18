@@ -4,6 +4,7 @@ const { R } = require("redbean-node");
 const apicache = require("../modules/apicache");
 const { UptimeKumaServer } = require("../uptime-kuma-server");
 const Maintenance = require("../model/maintenance");
+const { checkMonitorOwner } = require("../client");
 const server = UptimeKumaServer.getInstance();
 
 /**
@@ -79,6 +80,18 @@ module.exports.maintenanceSocketHandler = (socket) => {
     socket.on("addMonitorMaintenance", async (maintenanceID, monitors, callback) => {
         try {
             checkLogin(socket);
+
+            // Only the user's own maintenance and monitors (any maintenance's links could be replaced before)
+            const ownMaintenance = await R.getRow("SELECT id FROM maintenance WHERE id = ? AND user_id = ?", [
+                maintenanceID,
+                socket.userID,
+            ]);
+            if (!ownMaintenance) {
+                throw new Error("Permission denied.");
+            }
+            for (const monitor of monitors) {
+                await checkMonitorOwner(socket.userID, monitor.id);
+            }
 
             await R.exec("DELETE FROM monitor_maintenance WHERE maintenance_id = ?", [
                 maintenanceID

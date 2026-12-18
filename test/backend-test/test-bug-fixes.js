@@ -657,3 +657,95 @@ test("security: monitor tag add/edit/delete and delete monitor check ownership (
     assert.ok(deleteBody.indexOf("checkMonitorOwner") < deleteBody.indexOf(".stop()"), "ownership checked before stopping the monitor");
     assert.match(deleteBody, /UptimeCalculator\.remove\(monitorID\)/, "calculator dropped on delete");
 });
+
+test("RSS: down-since falls back to the start of the DOWN streak (events cleared) and the pubDate is UTC", async () => {
+    const StatusPage = require("../../server/model/status_page");
+    const m = await insertMonitor({ name: "rss-streak" });
+    const now = dayjs.utc();
+    const at = (minutes) => now.subtract(minutes, "minute").format("YYYY-MM-DD HH:mm:ss.SSS");
+    await insertBeat(m, { status: UP,
+        time: at(30) });
+    await insertBeat(m, { status: DOWN,
+        time: at(20) });
+    await insertBeat(m, { status: DOWN,
+        time: at(10) });
+    // No important rows at all (as after "Clear Events")
+    const statusPageID = await insertPublicStatusPage("rss-streak-page", [ m ]);
+    const statusPage = await R.findOne("status_page", " id = ? ", [ statusPageID ]);
+
+    assert.deepStrictEqual(await StatusPage.getDownSince([ m ]), new Map([[ m, at(20) ]]));
+    const rss = await StatusPage.renderRSS(statusPage, "rss-streak-page");
+    assert.ok(rss.includes(`<guid>${m}-${at(20)}</guid>`), rss);
+    assert.ok(rss.includes(`<pubDate>${dayjs.utc(at(20)).toDate().toUTCString()}</pubDate>`), rss);
+    await insertBeat(m, { status: DOWN,
+        time: at(1) });
+    assert.ok((await StatusPage.renderRSS(statusPage, "rss-streak-page")).includes(`<guid>${m}-${at(20)}</guid>`));
+});
+
+test("cert-exp badge: an empty or malformed TLS info row gives the No/Bad Cert badge, not an error", async () => {
+    const m = await insertMonitor({ name: "certexp-bad" });
+    await insertPublicStatusPage("certexp-page", [ m ]);
+    await R.knex("monitor_tls_info").insert({ monitor_id: m,
+        info_json: "" });
+    const res = await getFromApiRouter(`/api/badge/${m}/cert-exp`);
+    assert.strictEqual(res.status, 200);
+    assert.match(res.body, /No\/Bad Cert/);
+});
+
+test("security: clearStatistics, addMonitorMaintenance and monitor parent only touch the user's own data", async () => {
+    const { clearStatistics } = require("../../server/client");
+    const mine = await insertMonitor({ name: "stats-mine",
+        user_id: 1 });
+    const theirs = await insertMonitor({ name: "stats-theirs",
+        user_id: 2 });
+    for (const id of [ mine, theirs ]) {
+        await insertBeat(id);
+        await R.knex("stat_minutely").insert({ monitor_id: id,
+            timestamp: 1000 + id,
+            ping: 1,
+            up: 1,
+            down: 0 });
+    }
+    await clearStatistics(1);
+    assert.strictEqual(await R.getCell("SELECT COUNT(*) FROM heartbeat WHERE monitor_id = ?", [ mine ]), 0);
+    assert.strictEqual(await R.getCell("SELECT COUNT(*) FROM stat_minutely WHERE monitor_id = ?", [ mine ]), 0);
+    assert.strictEqual(await R.getCell("SELECT COUNT(*) FROM heartbeat WHERE monitor_id = ?", [ theirs ]), 1, "other user's heartbeats kept");
+    assert.strictEqual(await R.getCell("SELECT COUNT(*) FROM stat_minutely WHERE monitor_id = ?", [ theirs ]), 1, "other user's stats kept");
+
+    // addMonitorMaintenance
+    const { maintenanceSocketHandler } = require("../../server/socket-handlers/maintenance-socket-handler");
+    const handlers = {};
+    maintenanceSocketHandler({ userID: 1,
+        on: (event, fn) => {
+            handlers[event] = fn;
+        } });
+    const [ myMaintenance ] = await R.knex("maintenance").insert({ title: "mine",
+        description: "",
+        user_id: 1,
+        strategy: "manual",
+        active: 1 });
+    const [ theirMaintenance ] = await R.knex("maintenance").insert({ title: "theirs",
+        description: "",
+        user_id: 2,
+        strategy: "manual",
+        active: 1 });
+    await R.knex("monitor_maintenance").insert({ monitor_id: theirs,
+        maintenance_id: theirMaintenance });
+    const call = (...args) => new Promise(resolve => handlers.addMonitorMaintenance(...args, resolve));
+    assert.strictEqual((await call(theirMaintenance, [{ id: mine }])).ok, false);
+    assert.deepStrictEqual(await R.getCol("SELECT monitor_id FROM monitor_maintenance WHERE maintenance_id = ?", [ theirMaintenance ]), [ theirs ], "other user's links kept");
+    assert.strictEqual((await call(myMaintenance, [{ id: theirs }])).ok, false);
+    assert.strictEqual((await call(myMaintenance, [{ id: mine }])).ok, true);
+    assert.deepStrictEqual(await R.getCol("SELECT monitor_id FROM monitor_maintenance WHERE maintenance_id = ?", [ myMaintenance ]), [ mine ]);
+
+    // add / editMonitor parent checks (server.js handlers, not loadable in a unit test)
+    const source = require("fs").readFileSync(path.join(ROOT, "server/server.js"), "utf8");
+    const body = (event) => {
+        const start = source.indexOf(`socket.on("${event}"`);
+        return source.slice(start, source.indexOf("socket.on(", start + 10));
+    };
+    assert.match(body("add"), /checkMonitorOwner\(socket\.userID, monitor\.parent\)/);
+    assert.match(body("editMonitor"), /Number\(monitor\.parent\) === Number\(monitor\.id\)/);
+    assert.match(body("editMonitor"), /checkMonitorOwner\(socket\.userID, monitor\.parent\)/);
+    assert.match(body("clearStatistics"), /clearStatistics\(socket\.userID\)/);
+});

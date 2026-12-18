@@ -132,7 +132,7 @@ const twoFAVerifyOptions = {
 const testMode = !!args["test"] || false;
 
 // Must be after io instantiation
-const { sendNotificationList, sendHeartbeatList, sendHeartbeatListBatch, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
+const { sendNotificationList, sendHeartbeatList, sendHeartbeatListBatch, getImportantHeartbeatListCount, getImportantHeartbeatListPaged, getMonitorBeats, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
 const { statusPageSocketHandler } = require("./socket-handlers/status-page-socket-handler");
 const { databaseSocketHandler } = require("./socket-handlers/database-socket-handler");
 const { remoteBrowserSocketHandler } = require("./socket-handlers/remote-browser-socket-handler");
@@ -985,22 +985,8 @@ let needSetup = false;
 
                 log.info("monitor", `Get Monitor Beats: ${monitorID} User ID: ${socket.userID}`);
 
-                if (period == null) {
-                    throw new Error("Invalid period.");
-                }
-
-                const sqlHourOffset = Database.sqlHourOffset();
-
-                let list = await R.getAll(`
-                    SELECT *
-                    FROM heartbeat
-                    WHERE monitor_id = ?
-                      AND time > ${sqlHourOffset}
-                    ORDER BY time ASC
-                `, [
-                    monitorID,
-                    -period,
-                ]);
+                // Scoped to the user's own monitors
+                let list = await getMonitorBeats(socket.userID, monitorID, period);
 
                 callback({
                     ok: true,
@@ -1264,14 +1250,8 @@ let needSetup = false;
             try {
                 checkLogin(socket);
 
-                let count;
-                if (monitorID == null) {
-                    count = await R.count("heartbeat", "important = 1");
-                } else {
-                    count = await R.count("heartbeat", "monitor_id = ? AND important = 1", [
-                        monitorID,
-                    ]);
-                }
+                // Scoped to the user's own monitors
+                let count = await getImportantHeartbeatListCount(socket.userID, monitorID);
 
                 callback({
                     ok: true,
@@ -1289,30 +1269,8 @@ let needSetup = false;
             try {
                 checkLogin(socket);
 
-                let list;
-                if (monitorID == null) {
-                    list = await R.find("heartbeat", `
-                        important = 1
-                        ORDER BY time DESC
-                        LIMIT ?
-                        OFFSET ?
-                    `, [
-                        count,
-                        offset,
-                    ]);
-                } else {
-                    list = await R.find("heartbeat", `
-                        monitor_id = ?
-                        AND important = 1
-                        ORDER BY time DESC
-                        LIMIT ?
-                        OFFSET ?
-                    `, [
-                        monitorID,
-                        count,
-                        offset,
-                    ]);
-                }
+                // Scoped to the user's own monitors
+                let list = await getImportantHeartbeatListPaged(socket.userID, monitorID, offset, count);
 
                 callback({
                     ok: true,

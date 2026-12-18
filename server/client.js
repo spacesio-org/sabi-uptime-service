@@ -135,6 +135,98 @@ async function sendImportantHeartbeatList(socket, monitorID, toUser = false, ove
 }
 
 /**
+ * SQL condition limiting heartbeat rows to monitors owned by a user.
+ * Every user-facing heartbeat read must include it so a user can never read another user's heartbeats.
+ */
+const OWNED_MONITOR_CONDITION = "monitor_id IN (SELECT id FROM monitor WHERE user_id = ?)";
+
+/**
+ * Count important heartbeats (events) of one monitor, or of all monitors, owned by the user.
+ * A monitor the user does not own counts as having no events.
+ * @param {number} userID ID of the logged-in user
+ * @param {number|null} monitorID Monitor ID, or null for all of the user's monitors
+ * @returns {Promise<number>} Count
+ */
+async function getImportantHeartbeatListCount(userID, monitorID) {
+    if (monitorID == null) {
+        return await R.count("heartbeat", `important = 1 AND ${OWNED_MONITOR_CONDITION}`, [
+            userID,
+        ]);
+    }
+    return await R.count("heartbeat", `monitor_id = ? AND important = 1 AND ${OWNED_MONITOR_CONDITION}`, [
+        monitorID,
+        userID,
+    ]);
+}
+
+/**
+ * One page of important heartbeats (events) of one monitor, or of all monitors, owned by the user,
+ * newest first. A monitor the user does not own has no events.
+ * @param {number} userID ID of the logged-in user
+ * @param {number|null} monitorID Monitor ID, or null for all of the user's monitors
+ * @param {number} offset Rows to skip
+ * @param {number} count Page size
+ * @returns {Promise<Bean[]>} Heartbeat beans
+ */
+async function getImportantHeartbeatListPaged(userID, monitorID, offset, count) {
+    if (monitorID == null) {
+        return await R.find("heartbeat", `
+            important = 1
+            AND ${OWNED_MONITOR_CONDITION}
+            ORDER BY time DESC
+            LIMIT ?
+            OFFSET ?
+        `, [
+            userID,
+            count,
+            offset,
+        ]);
+    }
+    return await R.find("heartbeat", `
+        monitor_id = ?
+        AND important = 1
+        AND ${OWNED_MONITOR_CONDITION}
+        ORDER BY time DESC
+        LIMIT ?
+        OFFSET ?
+    `, [
+        monitorID,
+        userID,
+        count,
+        offset,
+    ]);
+}
+
+/**
+ * Heartbeats of a monitor owned by the user within the last `period` hours, oldest first.
+ * A monitor the user does not own has no heartbeats.
+ * @param {number} userID ID of the logged-in user
+ * @param {number} monitorID Monitor ID
+ * @param {number} period Period in hours
+ * @returns {Promise<object[]>} Heartbeat rows
+ */
+async function getMonitorBeats(userID, monitorID, period) {
+    if (period == null) {
+        throw new Error("Invalid period.");
+    }
+
+    const sqlHourOffset = Database.sqlHourOffset();
+
+    return await R.getAll(`
+        SELECT *
+        FROM heartbeat
+        WHERE monitor_id = ?
+          AND ${OWNED_MONITOR_CONDITION}
+          AND time > ${sqlHourOffset}
+        ORDER BY time ASC
+    `, [
+        monitorID,
+        userID,
+        -period,
+    ]);
+}
+
+/**
  * Emit proxy list to client
  * @param {Socket} socket Socket.io socket instance
  * @returns {Promise<Bean[]>} List of proxies
@@ -284,6 +376,9 @@ module.exports = {
     sendImportantHeartbeatList,
     sendHeartbeatList,
     sendHeartbeatListBatch,
+    getImportantHeartbeatListCount,
+    getImportantHeartbeatListPaged,
+    getMonitorBeats,
     sendProxyList,
     sendAPIKeyList,
     sendInfo,

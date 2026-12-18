@@ -532,3 +532,43 @@ test("certificate notification: a failed send releases the claim, a smaller sent
         Notification.send = originalSend;
     }
 });
+
+test("index migration: creates the missing indexes, skips covered ones, the planner uses them, down/up round-trips", async () => {
+    const migration = require("../../db/knex_migrations/2026-12-18-0000-add-db-perf-indexes.js");
+    const indexNames = async (table) => (await R.knex.raw("SELECT name FROM pragma_index_list(?)", [ table ])).map(row => row.name);
+
+    for (const { table, name } of migration.INDEXES) {
+        assert.ok((await indexNames(table)).includes(name), `${name} on ${table}`);
+    }
+
+    const plan = async (sql, params) => (await R.knex.raw(`EXPLAIN QUERY PLAN ${sql}`, params)).map(row => row.detail).join(" | ");
+    assert.match(await plan("SELECT * FROM monitor WHERE user_id = ? ORDER BY weight DESC, name", [ 1 ]), /monitor_user_id_weight_index/);
+    assert.match(await plan("SELECT * FROM monitor WHERE push_token = ? AND active = 1", [ "x" ]), /monitor_push_token_index/);
+    assert.match(await plan("SELECT id, parent, active FROM monitor WHERE parent = ?", [ 1 ]), /monitor_parent_index/);
+    assert.match(await plan("SELECT monitor_id, tag_id FROM monitor_tag WHERE monitor_id IN (?, ?)", [ 1, 2 ]), /monitor_tag_monitor_id_index/);
+    assert.match(await plan("SELECT * FROM monitor_tls_info WHERE monitor_id = ?", [ 1 ]), /monitor_tls_info_monitor_id_index/);
+    assert.match(await plan("SELECT * FROM `group` WHERE public = 1 AND status_page_id = ? ORDER BY weight", [ 1 ]), /group_status_page_id_public_weight_index/);
+    assert.match(await plan("SELECT monitor_id FROM monitor_group WHERE group_id = ? ORDER BY weight", [ 1 ]), /monitor_group_group_id_weight_index/);
+    assert.match(await plan("SELECT monitor_id FROM monitor_notification WHERE notification_id = ?", [ 1 ]), /monitor_notification_notification_id_monitor_id_index/);
+
+    // down drops exactly these, up recreates them (idempotent)
+    await migration.down(R.knex);
+    for (const { table, name } of migration.INDEXES) {
+        assert.ok(!(await indexNames(table)).includes(name), `${name} dropped`);
+    }
+    await migration.up(R.knex);
+    await migration.up(R.knex);
+    for (const { table, name } of migration.INDEXES) {
+        assert.ok((await indexNames(table)).includes(name), `${name} recreated`);
+    }
+
+    // An existing index with the same leading columns (e.g. old SQLite installs) is not duplicated
+    await migration.down(R.knex);
+    await R.knex.raw("CREATE INDEX legacy_tls_monitor ON monitor_tls_info (monitor_id)");
+    await migration.up(R.knex);
+    const tlsIndexes = await indexNames("monitor_tls_info");
+    assert.ok(tlsIndexes.includes("legacy_tls_monitor"));
+    assert.ok(!tlsIndexes.includes("monitor_tls_info_monitor_id_index"));
+    await R.knex.raw("DROP INDEX legacy_tls_monitor");
+    await migration.up(R.knex);
+});

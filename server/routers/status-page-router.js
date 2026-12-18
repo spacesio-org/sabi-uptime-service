@@ -107,9 +107,8 @@ router.get("/api/status-page/heartbeat/:slug", cache("1 minutes"), async (reques
                 heartbeatList[monitorID] = list.slice().reverse();
             }
 
-            // Sequential on purpose: getUptimeCalculator() registers a calculator before its init()
-            // finishes, so parallel first-time loads would widen that window. Active monitors are
-            // already in memory, so this loop normally issues no queries.
+            // Active monitors are already in memory, so this loop normally issues no queries.
+            // Calculators of inactive monitors load once each (getUptimeCalculator shares an in-flight init()).
             for (const monitorID of new Set(monitorIDList)) {
                 const uptimeCalculator = await UptimeCalculator.getUptimeCalculator(monitorID);
                 uptimeList[`${monitorID}_24`] = uptimeCalculator.get24Hour().uptime;

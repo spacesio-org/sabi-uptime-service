@@ -248,3 +248,63 @@ test("badges: a public monitor without heartbeats gets an N/A badge instead of a
     const ping = await getFromApiRouter(`/api/badge/${fresh}/response?label=y`);
     assert.match(ping.body, /123ms/);
 });
+
+test("UptimeCalculator.getUptimeCalculator: concurrent first calls share one init() and never see an unloaded calculator", async () => {
+    const { UptimeCalculator } = require("../../server/uptime-calculator");
+    const monitorID = await insertMonitor({ name: "calc-race" });
+    const minuteKey = Math.floor(dayjs.utc().subtract(5, "minute").unix() / 60) * 60;
+    await R.knex("stat_minutely").insert({ monitor_id: monitorID,
+        timestamp: minuteKey,
+        ping: 10,
+        up: 7,
+        down: 1 });
+
+    let inits = 0;
+    const originalInit = UptimeCalculator.prototype.init;
+    UptimeCalculator.prototype.init = async function (...args) {
+        inits++;
+        // Let the other caller run while the DB reads are in flight
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return originalInit.apply(this, args);
+    };
+    try {
+        // What the second caller sees at the moment it gets the calculator (it would update()/read it right away)
+        let seenBySecondCaller = null;
+        const [ a, b ] = await Promise.all([
+            UptimeCalculator.getUptimeCalculator(monitorID),
+            // Second caller starts while the first init() is still loading
+            new Promise(resolve => setTimeout(resolve, 5))
+                .then(() => UptimeCalculator.getUptimeCalculator(monitorID))
+                .then(calculator => {
+                    seenBySecondCaller = calculator.minutelyUptimeDataList.length();
+                    return calculator;
+                }),
+        ]);
+        assert.strictEqual(a, b, "same calculator");
+        assert.strictEqual(inits, 1, "init() ran once");
+        // Both callers see the loaded data (the old code returned the calculator to the second caller before init())
+        const reference = new UptimeCalculator();
+        await originalInit.call(reference, monitorID);
+        assert.ok(reference.minutelyUptimeDataList.length() > 0);
+        assert.strictEqual(seenBySecondCaller, reference.minutelyUptimeDataList.length(), "second caller got a loaded calculator");
+        assert.strictEqual(b.minutelyUptimeDataList.length(), reference.minutelyUptimeDataList.length());
+        assert.deepStrictEqual(b.get24Hour(), reference.get24Hour());
+        assert.strictEqual(await UptimeCalculator.getUptimeCalculator(monitorID), a, "registered after init()");
+    } finally {
+        UptimeCalculator.prototype.init = originalInit;
+        await UptimeCalculator.remove(monitorID);
+    }
+
+    // A failed init() is not left registered (the old code kept an empty calculator forever)
+    UptimeCalculator.prototype.init = async () => {
+        throw new Error("db down");
+    };
+    try {
+        await assert.rejects(UptimeCalculator.getUptimeCalculator(monitorID), /db down/);
+    } finally {
+        UptimeCalculator.prototype.init = originalInit;
+    }
+    const retried = await UptimeCalculator.getUptimeCalculator(monitorID);
+    assert.ok(retried.minutelyUptimeDataList.length() > 0, "loaded on retry");
+    await UptimeCalculator.remove(monitorID);
+});

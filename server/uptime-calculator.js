@@ -15,6 +15,13 @@ class UptimeCalculator {
     static list = {};
 
     /**
+     * In-flight first loads, so concurrent callers share one init() and nobody gets a calculator before it is loaded.
+     * @private
+     * @type {{string:Promise<UptimeCalculator>}}
+     */
+    static loading = {};
+
+    /**
      * For testing purposes, we can set the current date to a specific date.
      * @type {dayjs.Dayjs}
      */
@@ -81,11 +88,30 @@ class UptimeCalculator {
             throw new Error("Monitor ID is required");
         }
 
-        if (!UptimeCalculator.list[monitorID]) {
-            UptimeCalculator.list[monitorID] = new UptimeCalculator();
-            await UptimeCalculator.list[monitorID].init(monitorID);
+        if (UptimeCalculator.list[monitorID]) {
+            return UptimeCalculator.list[monitorID];
         }
-        return UptimeCalculator.list[monitorID];
+
+        // Register the calculator only after init() has loaded its data. Registering it first let a
+        // concurrent caller (heartbeat, status page, badge) read or update() an empty calculator, whose
+        // stat rows were then written from incomplete data. Concurrent first calls share one init().
+        if (!UptimeCalculator.loading[monitorID]) {
+            const calculator = new UptimeCalculator();
+            const loading = calculator.init(monitorID).then(() => {
+                if (UptimeCalculator.loading[monitorID] === loading) {
+                    delete UptimeCalculator.loading[monitorID];
+                    UptimeCalculator.list[monitorID] = calculator;
+                }
+                return calculator;
+            }, (error) => {
+                if (UptimeCalculator.loading[monitorID] === loading) {
+                    delete UptimeCalculator.loading[monitorID];
+                }
+                throw error;
+            });
+            UptimeCalculator.loading[monitorID] = loading;
+        }
+        return await UptimeCalculator.loading[monitorID];
     }
 
     /**
@@ -95,6 +121,7 @@ class UptimeCalculator {
      */
     static async remove(monitorID) {
         delete UptimeCalculator.list[monitorID];
+        delete UptimeCalculator.loading[monitorID];
     }
 
     /**

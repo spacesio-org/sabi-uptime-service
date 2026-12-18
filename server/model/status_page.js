@@ -87,7 +87,9 @@ class StatusPage extends BeanModel {
             feed.addItem({
                 title: `${heartbeat.name} is down`,
                 description: `${heartbeat.name} has been down since ${heartbeat.time}`,
-                id: heartbeat.monitorID,
+                // One item per monitor and down-since time (`monitorID` does not exist on these objects,
+                // which left every item without a <guid>)
+                id: `${heartbeat.id}-${heartbeat.time}`,
                 date: new Date(heartbeat.time),
             });
         });

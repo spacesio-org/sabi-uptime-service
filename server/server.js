@@ -958,17 +958,16 @@ let needSetup = false;
 
                 log.info("monitor", `Get Monitor: ${monitorID} User ID: ${socket.userID}`);
 
-                let monitor = await R.findOne("monitor", " id = ? AND user_id = ? ", [
-                    monitorID,
-                    socket.userID,
-                ]);
-                const monitorData = [{ id: monitor.id,
-                    active: monitor.active
-                }];
-                const preloadData = await Monitor.preparePreloadData(monitorData);
+                // Same loading as the monitor list (preload input includes `name`, so pathName no longer
+                // ends in "undefined"); scoped to the user's own monitors
+                const monitorList = await server.getMonitorJSONList(socket.userID, monitorID);
+                const monitor = Object.values(monitorList)[0];
+                if (!monitor) {
+                    throw new Error("Monitor not found");
+                }
                 callback({
                     ok: true,
-                    monitor: monitor.toJSON(preloadData),
+                    monitor,
                 });
 
             } catch (e) {

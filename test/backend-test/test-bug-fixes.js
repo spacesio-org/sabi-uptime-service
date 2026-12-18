@@ -424,3 +424,42 @@ test("getCertExpiry / public preload: malformed monitor_tls_info.info_json means
     assert.strictEqual(json.validCert, false);
     assert.strictEqual(json.certExpiryDaysRemaining, "");
 });
+
+test("RSS feed items get a <guid> (monitor id and down-since time)", async () => {
+    const StatusPage = require("../../server/model/status_page");
+    const down = await insertMonitor({ name: "rss-down" });
+    const time = dayjs.utc().subtract(3, "minute").format("YYYY-MM-DD HH:mm:ss.SSS");
+    await insertBeat(down, { status: DOWN,
+        time });
+    const statusPageID = await insertPublicStatusPage("rss-page", [ down ]);
+    const statusPage = await R.findOne("status_page", " id = ? ", [ statusPageID ]);
+
+    const rss = await StatusPage.renderRSS(statusPage, "rss-page");
+    assert.match(rss, /<title><!\[CDATA\[rss-down is down\]\]><\/title>/);
+    assert.ok(rss.includes(`<guid>${down}-${time}</guid>`), rss);
+    assert.ok(!rss.includes("undefined"));
+});
+
+test("getMonitor: the single-monitor JSON has the full pathName and is scoped to the user", async () => {
+    const parent = await insertMonitor({ name: "gm-parent",
+        type: "group",
+        url: null });
+    const child = await insertMonitor({ name: "gm-child",
+        parent });
+    const theirs = await insertMonitor({ name: "gm-theirs",
+        user_id: 2 });
+
+    // server.getMonitorJSONList() is what the getMonitor socket handler now uses
+    const getMonitorJSONList = UptimeKumaServer.prototype.getMonitorJSONList;
+    const list = await getMonitorJSONList.call(fakeServer, 1, child);
+    const json = Object.values(list)[0];
+    assert.strictEqual(json.id, child);
+    assert.strictEqual(json.name, "gm-child");
+    assert.strictEqual(json.pathName, "gm-parent / gm-child");
+    assert.deepStrictEqual(await getMonitorJSONList.call(fakeServer, 1, theirs), {});
+
+    // The old handler built the preload input without `name`
+    const old = await Monitor.preparePreloadData([{ id: child,
+        active: 1 }]);
+    assert.deepStrictEqual(old.paths.get(child), [ "gm-parent", undefined ], "documents the old bug");
+});

@@ -134,7 +134,7 @@ class StatusPage extends BeanModel {
                 SELECT * FROM (
                     SELECT monitor_id, status, time FROM heartbeat
                     WHERE monitor_id = ? AND important = 1
-                    ORDER BY time DESC
+                    ORDER BY time DESC, id DESC
                     LIMIT 1
                 ) AS latest_important_${index}
             `).join(" UNION ALL ");
@@ -154,12 +154,12 @@ class StatusPage extends BeanModel {
             const lastNotDown = await R.getRow(`
                 SELECT time FROM heartbeat
                 WHERE monitor_id = ? AND status <> ?
-                ORDER BY time DESC
+                ORDER BY time DESC, id DESC
                 LIMIT 1
             `, [ monitorID, DOWN ]);
             const first = lastNotDown
-                ? await R.getRow("SELECT time FROM heartbeat WHERE monitor_id = ? AND time > ? ORDER BY time ASC LIMIT 1", [ monitorID, lastNotDown.time ])
-                : await R.getRow("SELECT time FROM heartbeat WHERE monitor_id = ? ORDER BY time ASC LIMIT 1", [ monitorID ]);
+                ? await R.getRow("SELECT time FROM heartbeat WHERE monitor_id = ? AND time > ? ORDER BY time ASC, id ASC LIMIT 1", [ monitorID, lastNotDown.time ])
+                : await R.getRow("SELECT time FROM heartbeat WHERE monitor_id = ? ORDER BY time ASC, id ASC LIMIT 1", [ monitorID ]);
             if (first) {
                 result.set(monitorID, first.time);
             }

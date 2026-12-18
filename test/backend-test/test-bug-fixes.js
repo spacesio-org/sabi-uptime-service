@@ -582,7 +582,7 @@ test("index migration: creates the missing indexes, skips covered ones, the plan
     assert.match(await plan("SELECT * FROM monitor WHERE user_id = ? ORDER BY weight DESC, name", [ 1 ]), /monitor_user_id_weight_index/);
     assert.match(await plan("SELECT * FROM monitor WHERE push_token = ? AND active = 1", [ "x" ]), /monitor_push_token_index/);
     assert.match(await plan("SELECT id, parent, active FROM monitor WHERE parent = ?", [ 1 ]), /monitor_parent_index/);
-    assert.match(await plan("SELECT monitor_id, tag_id FROM monitor_tag WHERE monitor_id IN (?, ?)", [ 1, 2 ]), /monitor_tag_monitor_id_index/);
+    assert.match(await plan("SELECT monitor_id, tag_id FROM monitor_tag WHERE monitor_id IN (?, ?)", [ 1, 2 ]), /monitor_tag_monitor_id_lookup_index/);
     assert.match(await plan("SELECT * FROM monitor_tls_info WHERE monitor_id = ?", [ 1 ]), /monitor_tls_info_monitor_id_index/);
     assert.match(await plan("SELECT * FROM `group` WHERE public = 1 AND status_page_id = ? ORDER BY weight", [ 1 ]), /group_status_page_id_public_weight_index/);
     assert.match(await plan("SELECT monitor_id FROM monitor_group WHERE group_id = ? ORDER BY weight", [ 1 ]), /monitor_group_group_id_weight_index/);
@@ -607,6 +607,16 @@ test("index migration: creates the missing indexes, skips covered ones, the plan
     assert.ok(tlsIndexes.includes("legacy_tls_monitor"));
     assert.ok(!tlsIndexes.includes("monitor_tls_info_monitor_id_index"));
     await R.knex.raw("DROP INDEX legacy_tls_monitor");
+    await migration.up(R.knex);
+
+    // Old SQLite installs: patch10.sql's monitor_tag_monitor_id_index is used instead, and down keeps it
+    await migration.down(R.knex);
+    await R.knex.raw("CREATE INDEX monitor_tag_monitor_id_index ON monitor_tag (monitor_id)");
+    await migration.up(R.knex);
+    assert.ok(!(await indexNames("monitor_tag")).includes("monitor_tag_monitor_id_lookup_index"));
+    await migration.down(R.knex);
+    assert.ok((await indexNames("monitor_tag")).includes("monitor_tag_monitor_id_index"), "patch10 index kept on rollback");
+    await R.knex.raw("DROP INDEX monitor_tag_monitor_id_index");
     await migration.up(R.knex);
 });
 
@@ -700,7 +710,7 @@ test("cert-exp badge: an empty or malformed TLS info row gives the No/Bad Cert b
     const res = await getFromApiRouter(`/api/badge/${m}/cert-exp`);
     assert.strictEqual(res.status, 200);
     assert.match(res.body, /No\/Bad Cert/);
-    for (const infoJSON of [ "{\"valid\":true}", "1", "null" ]) {
+    for (const infoJSON of [ "{\"valid\":true}", "{\"valid\":true,\"certInfo\":{\"daysRemaining\":null}}", "1", "null" ]) {
         await R.knex("monitor_tls_info").where({ monitor_id: m }).update({ info_json: infoJSON });
         const other = await getFromApiRouter(`/api/badge/${m}/cert-exp?x=${encodeURIComponent(infoJSON)}`);
         assert.strictEqual(other.status, 200, infoJSON);

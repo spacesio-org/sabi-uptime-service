@@ -25,7 +25,9 @@ const INDEXES = [
         columns: [ "parent" ] },
     // getMonitorTag / preparePublicPreloadData / getTags: WHERE monitor_id IN (...)
     { table: "monitor_tag",
-        name: "monitor_tag_monitor_id_index",
+        // Not "monitor_tag_monitor_id_index": old SQLite installs already have an index with that name
+        // (patch10.sql), and down must never drop an index this migration did not create
+        name: "monitor_tag_monitor_id_lookup_index",
         columns: [ "monitor_id" ] },
     // updateTlsInfo / getCertExpiry / getTlsInfoJSONMap / preparePublicPreloadData: WHERE monitor_id = ? / IN (...)
     { table: "monitor_tls_info",

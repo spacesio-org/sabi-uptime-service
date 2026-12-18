@@ -171,7 +171,8 @@ router.get("/api/badge/:id/status", cache("5 minutes"), async (request, response
             badgeValues.color = badgeConstants.naColor;
         } else {
             const heartbeat = await Monitor.getPreviousHeartbeat(requestedMonitorId);
-            const state = overrideValue !== undefined ? overrideValue : heartbeat.status;
+            // A public monitor without any heartbeat yet has no state ("N/A" badge below)
+            const state = overrideValue !== undefined ? overrideValue : heartbeat?.status;
 
             if (label === undefined) {
                 badgeValues.label = "Status";
@@ -543,8 +544,8 @@ router.get("/api/badge/:id/response", cache("5 minutes"), async (request, respon
                 requestedMonitorId
             );
 
-            if (!heartbeat.ping) {
-                // return a "N/A" badge in naColor (grey), if previous heartbeat has no ping
+            if (!heartbeat?.ping) {
+                // return a "N/A" badge in naColor (grey), if there is no previous heartbeat or it has no ping
 
                 badgeValues.message = "N/A";
                 badgeValues.color = badgeConstants.naColor;

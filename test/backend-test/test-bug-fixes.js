@@ -179,3 +179,72 @@ test("security: getMonitorBeats only returns heartbeats of the user's own monito
     assert.deepStrictEqual(await getMonitorBeats(1, theirs, 24), [], "another user's monitor has no beats");
     await assert.rejects(getMonitorBeats(1, mine, null), /Invalid period/);
 });
+
+/**
+ * Create a status page with one public group containing the given monitors
+ * @param {string} slug status page slug
+ * @param {number[]} monitorIDs monitors to put in the group
+ * @returns {Promise<number>} status page id
+ */
+async function insertPublicStatusPage(slug, monitorIDs) {
+    const [ statusPageID ] = await R.knex("status_page").insert({ slug,
+        title: slug,
+        icon: "",
+        theme: "light" });
+    const [ groupID ] = await R.knex("group").insert({ name: `${slug} group`,
+        public: 1,
+        status_page_id: statusPageID,
+        weight: 1 });
+    await R.knex("monitor_group").insert(monitorIDs.map((monitorID, i) => ({ monitor_id: monitorID,
+        group_id: groupID,
+        weight: i + 1 })));
+    return statusPageID;
+}
+
+/**
+ * Serve the API router on an ephemeral port and GET a path
+ * @param {string} urlPath path to request
+ * @returns {Promise<{status: number, body: string}>} response
+ */
+async function getFromApiRouter(urlPath) {
+    const express = require("express");
+    const app = express();
+    app.use(require("../../server/routers/api-router"));
+    const httpServer = await new Promise(resolve => {
+        const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    try {
+        // Bypass the response cache: each check must hit the handler, and cache expiry timers would keep the process alive
+        const res = await fetch(`http://127.0.0.1:${httpServer.address().port}${urlPath}`, {
+            headers: { "x-apicache-bypass": "true" },
+        });
+        return { status: res.status,
+            body: await res.text() };
+    } finally {
+        await new Promise(resolve => httpServer.close(resolve));
+    }
+}
+
+test("badges: a public monitor without heartbeats gets an N/A badge instead of an error", async () => {
+    const fresh = await insertMonitor({ name: "badge-no-beats" });
+    await insertPublicStatusPage("badge-page", [ fresh ]);
+
+    const status = await getFromApiRouter(`/api/badge/${fresh}/status`);
+    assert.strictEqual(status.status, 200);
+    assert.match(status.body, /<svg/);
+    assert.match(status.body, /Status/);
+    assert.match(status.body, /N\/A/);
+
+    const responseBadge = await getFromApiRouter(`/api/badge/${fresh}/response`);
+    assert.strictEqual(responseBadge.status, 200);
+    assert.match(responseBadge.body, /<svg/);
+    assert.match(responseBadge.body, /N\/A/);
+
+    // Unchanged when there is a heartbeat
+    await insertBeat(fresh, { status: UP,
+        ping: 123 });
+    const up = await getFromApiRouter(`/api/badge/${fresh}/status?label=x`);
+    assert.match(up.body, /Up/);
+    const ping = await getFromApiRouter(`/api/badge/${fresh}/response?label=y`);
+    assert.match(ping.body, /123ms/);
+});

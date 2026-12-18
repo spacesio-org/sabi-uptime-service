@@ -72,7 +72,7 @@ class StatusPage extends BeanModel {
      * @returns {Promise<string>} the rendered html
      */
     static async renderRSS(statusPage, slug) {
-        const { heartbeats, statusDescription } = await StatusPage.getRSSPageData(statusPage);
+        let { heartbeats, statusDescription } = await StatusPage.getRSSPageData(statusPage);
 
         let proto = config.isSSL ? "https" : "http";
         let host = `${proto}://${config.hostname || "localhost"}:${config.port}/status/${slug}`;
@@ -86,6 +86,16 @@ class StatusPage extends BeanModel {
         });
 
         const downSince = await StatusPage.getDownSince(heartbeats.map(heartbeat => heartbeat.id));
+
+        // A monitor listed in several public groups is one outage: one item per monitor (unique guid)
+        const seenMonitors = new Set();
+        heartbeats = heartbeats.filter(heartbeat => {
+            if (seenMonitors.has(Number(heartbeat.id))) {
+                return false;
+            }
+            seenMonitors.add(Number(heartbeat.id));
+            return true;
+        });
 
         heartbeats.forEach(heartbeat => {
             // When the monitor went down (its latest status change), not the time of its latest beat

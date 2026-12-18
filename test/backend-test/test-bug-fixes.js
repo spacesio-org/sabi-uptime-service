@@ -447,6 +447,16 @@ test("RSS feed items get a stable <guid> per outage (monitor id and down-since t
     assert.ok(rss.includes(`has been down since ${wentDown}`), rss);
     assert.ok(!rss.includes("undefined"));
 
+    // A monitor in two public groups of the page is one item
+    const [ secondGroup ] = await R.knex("group").insert({ name: "rss second group",
+        public: 1,
+        status_page_id: statusPageID,
+        weight: 2 });
+    await R.knex("monitor_group").insert({ monitor_id: down,
+        group_id: secondGroup,
+        weight: 1 });
+    assert.strictEqual((await StatusPage.renderRSS(statusPage, "rss-page")).split("<guid>").length - 1, 1);
+
     // A later beat of the same outage keeps the same guid
     await insertBeat(down, { status: DOWN,
         time: dayjs.utc().subtract(1, "minute").format("YYYY-MM-DD HH:mm:ss.SSS") });
@@ -774,4 +784,5 @@ test("security: clearStatistics, addMonitorMaintenance and monitor parent only t
     assert.match(body("editMonitor"), /monitor\.parent != null/);
     assert.match(body("editMonitor"), /childIDs\.map\(Number\)\.includes\(Number\(monitor\.parent\)\)/);
     assert.match(body("clearStatistics"), /clearStatistics\(socket\.userID\)/);
+    assert.match(body("clearStatistics"), /server\.monitorList\[monitorID\]\.active/, "paused monitors are not restarted");
 });

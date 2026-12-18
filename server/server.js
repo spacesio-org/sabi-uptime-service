@@ -1562,7 +1562,8 @@ let needSetup = false;
 
                 // Restart the user's monitors to reset the stats (restartMonitor rejects other users' monitors)
                 for (let monitorID in server.monitorList) {
-                    if (server.monitorList[monitorID].user_id === socket.userID) {
+                    // Paused monitors stay in monitorList; restarting them would unpause them
+                    if (server.monitorList[monitorID].user_id === socket.userID && server.monitorList[monitorID].active) {
                         // One failing restart (e.g. deleted meanwhile) must not leave the others stopped
                         try {
                             await restartMonitor(socket.userID, monitorID);

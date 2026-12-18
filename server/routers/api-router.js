@@ -490,7 +490,7 @@ router.get("/api/badge/:id/cert-exp", cache("5 minutes"), async (request, respon
                         label ?? "Cert Exp.",
                         labelSuffix,
                     ]);
-                    badgeValues.message = filterAndJoin([ prefix, date ? tlsInfo.certInfo.validTo : daysRemaining, suffix ]);
+                    badgeValues.message = filterAndJoin([ prefix, date ? tlsInfo.certInfo?.validTo : daysRemaining, suffix ]);
                 }
             }
         }

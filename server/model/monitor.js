@@ -1329,8 +1329,8 @@ class Monitor extends BeanModel {
         const result = new Map();
         const uniqueIDs = [ ...new Set(monitorIDList.map(Number)) ].filter(id => Number.isInteger(id));
 
-        for (let i = 0; i < uniqueIDs.length; i += 500) {
-            const chunk = uniqueIDs.slice(i, i + 500);
+        for (let i = 0; i < uniqueIDs.length; i += IN_LIST_CHUNK_SIZE) {
+            const chunk = uniqueIDs.slice(i, i + IN_LIST_CHUNK_SIZE);
             const placeholders = chunk.map(() => "?").join(",");
             const rows = await R.getAll(`
                 SELECT monitor_id, info_json FROM monitor_tls_info
@@ -1849,8 +1849,8 @@ class Monitor extends BeanModel {
         // Chunked to stay below bound-parameter limits on large status pages
         const tagRows = [];
         const tlsInfoRows = [];
-        for (let i = 0; i < monitorIDs.length; i += 500) {
-            const chunk = monitorIDs.slice(i, i + 500);
+        for (let i = 0; i < monitorIDs.length; i += IN_LIST_CHUNK_SIZE) {
+            const chunk = monitorIDs.slice(i, i + IN_LIST_CHUNK_SIZE);
             const placeholders = chunk.map(() => "?").join(",");
 
             const [ chunkTagRows, chunkTlsInfoRows ] = await Promise.all([
@@ -1949,8 +1949,8 @@ class Monitor extends BeanModel {
         while (level.length > 0) {
             level.forEach(id => expanded.add(id));
             const children = [];
-            for (let i = 0; i < level.length; i += 500) {
-                const chunk = level.slice(i, i + 500);
+            for (let i = 0; i < level.length; i += IN_LIST_CHUNK_SIZE) {
+                const chunk = level.slice(i, i + IN_LIST_CHUNK_SIZE);
                 children.push(...await R.getAll(`
                     SELECT id, name, parent, active FROM monitor
                     WHERE parent IN (${chunk.map(() => "?").join(",")})

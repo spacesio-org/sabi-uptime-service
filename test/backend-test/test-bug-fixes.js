@@ -840,4 +840,7 @@ test("sendHeartbeatListBatch: a failing batch falls back to per-monitor lists; R
         info_json: "{\"valid\":true,\"certInfo\":{}}" });
     assert.match((await getFromApiRouter(`/api/badge/${c}/cert-exp`)).body, /No\/Bad Cert/);
     assert.match((await getFromApiRouter(`/api/badge/${c}/cert-exp?value=30`)).body, /30 days/);
+    const withDate = await getFromApiRouter(`/api/badge/${c}/cert-exp?value=30&date=1`);
+    assert.strictEqual(withDate.status, 200);
+    assert.match(withDate.body, /<svg/);
 });

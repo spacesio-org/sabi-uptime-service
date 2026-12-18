@@ -88,6 +88,7 @@ const app = server.app;
 log.debug("server", "Importing Monitor");
 const Monitor = require("./model/monitor");
 const User = require("./model/user");
+const { UptimeCalculator } = require("./uptime-calculator");
 
 log.debug("server", "Importing Settings");
 const { getSettings, setSettings, setting, initJWTSecret, checkLogin, doubleCheckPassword, shake256, SHAKE256_LENGTH, allowDevAllOrigin,
@@ -1066,6 +1067,9 @@ let needSetup = false;
                     socket.userID,
                 ]);
 
+                // Drop the deleted monitor's in-memory uptime data (it was kept until restart)
+                await UptimeCalculator.remove(monitorID);
+
                 // Fix #2880
                 apicache.clear();
 
@@ -1185,6 +1189,9 @@ let needSetup = false;
             try {
                 checkLogin(socket);
 
+                // Only on the user's own monitor
+                await checkMonitorOwner(socket.userID, monitorID);
+
                 await R.exec("INSERT INTO monitor_tag (tag_id, monitor_id, value) VALUES (?, ?, ?)", [
                     tagID,
                     monitorID,
@@ -1209,6 +1216,9 @@ let needSetup = false;
             try {
                 checkLogin(socket);
 
+                // Only on the user's own monitor
+                await checkMonitorOwner(socket.userID, monitorID);
+
                 await R.exec("UPDATE monitor_tag SET value = ? WHERE tag_id = ? AND monitor_id = ?", [
                     value,
                     tagID,
@@ -1232,6 +1242,9 @@ let needSetup = false;
         socket.on("deleteMonitorTag", async (tagID, monitorID, value, callback) => {
             try {
                 checkLogin(socket);
+
+                // Only on the user's own monitor
+                await checkMonitorOwner(socket.userID, monitorID);
 
                 await R.exec("DELETE FROM monitor_tag WHERE tag_id = ? AND monitor_id = ? AND value = ?", [
                     tagID,
@@ -1643,14 +1656,8 @@ async function updateMonitorNotification(monitorID, notificationIDList) {
  * @throws {Error} The specified user does not own the monitor
  */
 async function checkOwner(userID, monitorID) {
-    let row = await R.getRow("SELECT id FROM monitor WHERE id = ? AND user_id = ? ", [
-        monitorID,
-        userID,
-    ]);
-
-    if (! row) {
-        throw new Error("You do not own this monitor.");
-    }
+    // Single implementation shared with the heartbeat / chart handlers
+    await checkMonitorOwner(userID, monitorID);
 }
 
 /**

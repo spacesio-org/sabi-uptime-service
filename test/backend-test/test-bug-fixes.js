@@ -796,3 +796,48 @@ test("security: clearStatistics, addMonitorMaintenance and monitor parent only t
     assert.match(body("clearStatistics"), /clearStatistics\(socket\.userID\)/);
     assert.match(body("clearStatistics"), /server\.monitorList\[monitorID\]\.active/, "paused monitors are not restarted");
 });
+
+test("sendHeartbeatListBatch: a failing batch falls back to per-monitor lists; RSS down-since ties; cert-exp override", async () => {
+    const Heartbeat = require("../../server/model/heartbeat");
+    const { sendHeartbeatListBatch, sendHeartbeatList } = require("../../server/client");
+    const a = await insertMonitor({ name: "batch-fallback-a" });
+    const b = await insertMonitor({ name: "batch-fallback-b" });
+    await insertBeat(a);
+    await insertBeat(b);
+    const emitted = [];
+    const socket = { emit: (event, id, list) => emitted.push([ event, id, list.map(row => row.id) ]) };
+    const expected = [];
+    const expectedSocket = { emit: (event, id, list) => expected.push([ event, id, list.map(row => row.id) ]) };
+    await sendHeartbeatList(expectedSocket, a);
+    await sendHeartbeatList(expectedSocket, b);
+    const original = Heartbeat.getLatestRowsByMonitor;
+    Heartbeat.getLatestRowsByMonitor = async () => {
+        throw new Error("lock timeout");
+    };
+    try {
+        await sendHeartbeatListBatch(socket, [ a, b ]);
+    } finally {
+        Heartbeat.getLatestRowsByMonitor = original;
+    }
+    assert.deepStrictEqual(emitted, expected, "every monitor still gets its list");
+
+    // Down-since: a DOWN beat with the same time as the last UP beat (events cleared) is the outage start
+    const StatusPage = require("../../server/model/status_page");
+    const m = await insertMonitor({ name: "rss-tie" });
+    const same = dayjs.utc().subtract(9, "minute").format("YYYY-MM-DD HH:mm:ss.SSS");
+    await insertBeat(m, { status: UP,
+        time: same });
+    await insertBeat(m, { status: DOWN,
+        time: same });
+    await insertBeat(m, { status: DOWN,
+        time: dayjs.utc().subtract(2, "minute").format("YYYY-MM-DD HH:mm:ss.SSS") });
+    assert.deepStrictEqual(await StatusPage.getDownSince([ m ]), new Map([[ m, same ]]));
+
+    // cert-exp: ?value= still overrides when the stored valid cert has no daysRemaining
+    const c = await insertMonitor({ name: "certexp-override" });
+    await insertPublicStatusPage("certexp-override-page", [ c ]);
+    await R.knex("monitor_tls_info").insert({ monitor_id: c,
+        info_json: "{\"valid\":true,\"certInfo\":{}}" });
+    assert.match((await getFromApiRouter(`/api/badge/${c}/cert-exp`)).body, /No\/Bad Cert/);
+    assert.match((await getFromApiRouter(`/api/badge/${c}/cert-exp?value=30`)).body, /30 days/);
+});

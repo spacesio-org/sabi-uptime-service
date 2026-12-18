@@ -152,13 +152,18 @@ class StatusPage extends BeanModel {
             // Both reads walk monitor_time_index and stop at the first match (no full-history scan):
             // the latest non-DOWN beat, then the first beat after it
             const lastNotDown = await R.getRow(`
-                SELECT time FROM heartbeat
+                SELECT id, time FROM heartbeat
                 WHERE monitor_id = ? AND status <> ?
                 ORDER BY time DESC, id DESC
                 LIMIT 1
             `, [ monitorID, DOWN ]);
             const first = lastNotDown
-                ? await R.getRow("SELECT time FROM heartbeat WHERE monitor_id = ? AND time > ? ORDER BY time ASC, id ASC LIMIT 1", [ monitorID, lastNotDown.time ])
+                ? await R.getRow(`
+                    SELECT time FROM heartbeat
+                    WHERE monitor_id = ? AND (time > ? OR (time = ? AND id > ?))
+                    ORDER BY time ASC, id ASC
+                    LIMIT 1
+                `, [ monitorID, lastNotDown.time, lastNotDown.time, lastNotDown.id ])
                 : await R.getRow("SELECT time FROM heartbeat WHERE monitor_id = ? ORDER BY time ASC, id ASC LIMIT 1", [ monitorID ]);
             if (first) {
                 result.set(monitorID, first.time);

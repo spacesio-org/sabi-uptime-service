@@ -98,6 +98,21 @@ function isCovered(indexes, columns) {
     return false;
 }
 
+/**
+ * Whether a MariaDB/MySQL column is part of a foreign key
+ * @param {import("knex").Knex} knex Knex instance
+ * @param {string} table Table name
+ * @param {string} column Column name
+ * @returns {Promise<boolean>} True when the column references another table
+ */
+async function hasForeignKey(knex, table, column) {
+    const [ rows ] = await knex.raw(`
+        SELECT COUNT(*) AS n FROM information_schema.KEY_COLUMN_USAGE
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL
+    `, [ table, column ]);
+    return Number(rows[0].n) > 0;
+}
+
 exports.up = async function (knex) {
     for (const { table, name, columns } of INDEXES) {
         const indexes = await getIndexes(knex, table);
@@ -113,7 +128,7 @@ exports.up = async function (knex) {
 };
 
 exports.down = async function (knex) {
-    for (const { table, name } of INDEXES) {
+    for (const { table, name, columns } of INDEXES) {
         const indexes = await getIndexes(knex, table);
         if (!indexes.has(name)) {
             continue;
@@ -121,6 +136,12 @@ exports.down = async function (knex) {
         if (isSQLite(knex)) {
             await knex.raw("DROP INDEX IF EXISTS ??", [ name ]);
         } else {
+            // InnoDB may have dropped the index it created for a foreign key on columns[0] once this index
+            // could serve the key; dropping this one would then fail (errno 1553). Give the key its own index back.
+            indexes.delete(name);
+            if (!isCovered(indexes, [ columns[0] ]) && await hasForeignKey(knex, table, columns[0])) {
+                await knex.raw("ALTER TABLE ?? ADD INDEX ?? (??), ALGORITHM=INPLACE, LOCK=NONE", [ table, `${table}_${columns[0]}_fk_index`, columns[0] ]);
+            }
             await knex.raw("ALTER TABLE ?? DROP INDEX ??", [ table, name ]);
         }
     }

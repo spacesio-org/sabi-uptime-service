@@ -80,7 +80,8 @@ async function sendHeartbeatListBatch(socket, monitorIDList) {
 
     // All columns: the rows are sent to the client as-is.
     // Emitted chunk by chunk so the first monitors' history does not wait for the last chunk.
-    // A failing chunk does not stop the others (like the former per-monitor sends); the first error is rethrown.
+    // A failing chunk falls back to the per-monitor query for each of its monitors, so only monitors whose own
+    // query fails miss their list (like the former per-monitor sends); the first error is rethrown at the end.
     const CHUNK_SIZE = 200;
     let firstError = null;
     for (let i = 0; i < monitorIDList.length; i += CHUNK_SIZE) {
@@ -89,8 +90,15 @@ async function sendHeartbeatListBatch(socket, monitorIDList) {
         try {
             latestRows = await Heartbeat.getLatestRowsByMonitor(chunk, 100);
         } catch (e) {
-            log.error("client", "Cannot load heartbeat list: " + e.message);
-            firstError = firstError || e;
+            log.error("client", "Cannot load heartbeat list in batch, falling back to per monitor: " + e.message);
+            for (const monitorID of chunk) {
+                try {
+                    await sendHeartbeatList(socket, monitorID);
+                } catch (perMonitorError) {
+                    log.error("client", `Cannot load heartbeat list of monitor ${monitorID}: ${perMonitorError.message}`);
+                    firstError = firstError || perMonitorError;
+                }
+            }
             continue;
         }
 

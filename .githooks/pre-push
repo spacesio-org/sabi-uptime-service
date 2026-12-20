@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Blocks a push if the working tree contains known supply-chain malware patterns.
+root="$(git rev-parse --show-toplevel)"
+[ -x "$root/scripts/malware-check.sh" ] || [ -f "$root/scripts/malware-check.sh" ] || exit 0
+bash "$root/scripts/malware-check.sh" "$root" || { echo "pre-push blocked by scripts/malware-check.sh" >&2; exit 1; }

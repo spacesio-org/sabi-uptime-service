@@ -1066,14 +1066,7 @@ let needSetup = false;
                 // Check ownership before stopping the running monitor (another user's monitor was stopped
                 // in memory even though the scoped DELETE below then removed nothing). A monitor that no longer
                 // exists (double click, second tab) is already deleted: no error, as before.
-                if (!await checkMonitorDeletable(socket.userID, monitorID)) {
-                    callback({
-                        ok: true,
-                        msg: "successDeleted",
-                        msgi18n: true,
-                    });
-                    return;
-                }
+                await checkMonitorDeletable(socket.userID, monitorID);
 
                 if (monitorID in server.monitorList) {
                     await server.monitorList[monitorID].stop();

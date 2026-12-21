@@ -671,10 +671,11 @@ test("security: monitor tag add/edit/delete and delete monitor check ownership (
         const start = source.indexOf(`socket.on("${event}"`);
         assert.ok(start > 0, event);
         const body = source.slice(start, source.indexOf("socket.on(", start + 10));
-        assert.match(body, /checkMonitorOwner\(socket\.userID, monitorID\)|clear(Events|Heartbeats)\(socket\.userID, monitorID\)/, event);
+        assert.match(body, /checkMonitor(Owner|Deletable)\(socket\.userID, monitorID\)|clear(Events|Heartbeats)\(socket\.userID, monitorID\)/, event);
     }
     const deleteBody = source.slice(source.indexOf("socket.on(\"deleteMonitor\""), source.indexOf("socket.on(", source.indexOf("socket.on(\"deleteMonitor\"") + 10));
-    assert.ok(deleteBody.indexOf("checkMonitorOwner") < deleteBody.indexOf(".stop()"), "ownership checked before stopping the monitor");
+    assert.ok(deleteBody.indexOf("checkMonitorDeletable") > 0, "delete checks ownership");
+    assert.ok(deleteBody.indexOf("checkMonitorDeletable") < deleteBody.indexOf(".stop()"), "ownership checked before stopping the monitor");
     assert.match(deleteBody, /UptimeCalculator\.remove\(monitorID\)/, "calculator dropped on delete");
 });
 
@@ -854,6 +855,10 @@ test("cert-exp badge: ?date= shows validTo when only daysRemaining is missing; n
     assert.strictEqual(withDate.status, 200);
     assert.match(withDate.body, /2027-01-01/);
     assert.doesNotMatch(withDate.body, /No\/Bad Cert/);
+    // Unknown urgency: grey, not the "expired" down color
+    const { badgeConstants } = require("../../src/util");
+    assert.ok(withDate.body.includes(badgeConstants.naColor), withDate.body);
+    assert.ok(!withDate.body.includes(badgeConstants.defaultDownColor), withDate.body);
     // Days are still "No/Bad Cert" without daysRemaining
     assert.match((await getFromApiRouter(`/api/badge/${c}/cert-exp?y=1`)).body, /No\/Bad Cert/);
 
@@ -862,11 +867,16 @@ test("cert-exp badge: ?date= shows validTo when only daysRemaining is missing; n
     assert.match((await getFromApiRouter(`/api/badge/${c}/cert-exp?value=30&date=1&z=1`)).body, /No\/Bad Cert/);
 });
 
-test("deleteMonitor: a monitor that no longer exists is not an ownership error (server.js handler)", async () => {
-    const fs = require("fs");
-    const source = fs.readFileSync(path.join(ROOT, "server/server.js"), "utf8");
-    const start = source.indexOf("socket.on(\"deleteMonitor\"");
-    const body = source.slice(start, source.indexOf("socket.on(", start + 10));
-    // The ownership check only runs when the row exists; a missing row falls through to the scoped DELETE (ok)
-    assert.match(body, /if \(await R\.getCell\("SELECT 1 FROM monitor WHERE id = \?", \[ monitorID \]\)\) \{\s*await checkMonitorOwner\(socket\.userID, monitorID\);\s*\}/);
+test("deleteMonitor: a monitor that no longer exists is already deleted (ok), another user's is refused", async () => {
+    const { checkMonitorDeletable } = require("../../server/client");
+    const mine = await insertMonitor({ name: "del-mine",
+        user_id: 1 });
+    const theirs = await insertMonitor({ name: "del-theirs",
+        user_id: 2 });
+    assert.strictEqual(await checkMonitorDeletable(1, mine), true);
+    await assert.rejects(checkMonitorDeletable(1, theirs), /You do not own this monitor/);
+    // Second click / second tab / concurrent delete: the row is gone, so no ownership error (one query, no race)
+    await R.exec("DELETE FROM monitor WHERE id = ?", [ mine ]);
+    assert.strictEqual(await checkMonitorDeletable(1, mine), false);
+    assert.strictEqual(await checkMonitorDeletable(1, 987654321), false);
 });

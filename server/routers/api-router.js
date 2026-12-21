@@ -478,7 +478,10 @@ router.get("/api/badge/:id/cert-exp", cache("5 minutes"), async (request, respon
                 } else {
                     const daysRemaining = parseInt(overrideValue ?? tlsInfo.certInfo.daysRemaining);
 
-                    if (daysRemaining > warnDays) {
+                    if (Number.isNaN(daysRemaining)) {
+                        // ?date= of a valid cert without daysRemaining: the date is shown, its urgency is unknown
+                        badgeValues.color = badgeConstants.naColor;
+                    } else if (daysRemaining > warnDays) {
                         badgeValues.color = upColor;
                     } else if (daysRemaining > downDays) {
                         badgeValues.color = warnColor;

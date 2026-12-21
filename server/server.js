@@ -133,7 +133,7 @@ const twoFAVerifyOptions = {
 const testMode = !!args["test"] || false;
 
 // Must be after io instantiation
-const { sendNotificationList, sendHeartbeatList, sendHeartbeatListBatch, getImportantHeartbeatListCount, getImportantHeartbeatListPaged, getMonitorBeats, checkMonitorOwner, clearEvents, clearHeartbeats, clearStatistics, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
+const { sendNotificationList, sendHeartbeatList, sendHeartbeatListBatch, getImportantHeartbeatListCount, getImportantHeartbeatListPaged, getMonitorBeats, checkMonitorOwner, checkMonitorDeletable, clearEvents, clearHeartbeats, clearStatistics, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
 const { statusPageSocketHandler } = require("./socket-handlers/status-page-socket-handler");
 const { databaseSocketHandler } = require("./socket-handlers/database-socket-handler");
 const { remoteBrowserSocketHandler } = require("./socket-handlers/remote-browser-socket-handler");
@@ -1066,9 +1066,7 @@ let needSetup = false;
                 // Check ownership before stopping the running monitor (another user's monitor was stopped
                 // in memory even though the scoped DELETE below then removed nothing). A monitor that no longer
                 // exists (double click, second tab) is already deleted: no error, as before.
-                if (await R.getCell("SELECT 1 FROM monitor WHERE id = ?", [ monitorID ])) {
-                    await checkMonitorOwner(socket.userID, monitorID);
-                }
+                await checkMonitorDeletable(socket.userID, monitorID);
 
                 if (monitorID in server.monitorList) {
                     await server.monitorList[monitorID].stop();

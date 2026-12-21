@@ -160,6 +160,25 @@ async function checkMonitorOwner(userID, monitorID) {
 }
 
 /**
+ * Ownership check for deleting a monitor in one query: a monitor that no longer exists (double click, second tab,
+ * a concurrent delete) counts as already deleted, another user's monitor is refused
+ * @param {number} userID ID of the logged-in user
+ * @param {number} monitorID Monitor ID
+ * @returns {Promise<boolean>} True when the monitor exists (and is the user's), false when it is already gone
+ * @throws {Error} When the monitor belongs to another user
+ */
+async function checkMonitorDeletable(userID, monitorID) {
+    const ownerID = await R.getCell("SELECT user_id FROM monitor WHERE id = ?", [ monitorID ]);
+    if (ownerID === undefined || ownerID === null) {
+        return false;
+    }
+    if (Number(ownerID) !== Number(userID)) {
+        throw new Error("You do not own this monitor.");
+    }
+    return true;
+}
+
+/**
  * Clear the events (important flag and message) of a monitor owned by the user
  * @param {number} userID ID of the logged-in user
  * @param {number} monitorID Monitor ID
@@ -450,6 +469,7 @@ module.exports = {
     getImportantHeartbeatListPaged,
     getMonitorBeats,
     checkMonitorOwner,
+    checkMonitorDeletable,
     clearEvents,
     clearHeartbeats,
     clearStatistics,

@@ -865,6 +865,13 @@ test("cert-exp badge: ?date= shows validTo when only daysRemaining is missing; n
     // ?value= with ?date= and no certInfo: nothing to show, so No/Bad Cert (was an empty message)
     await R.knex("monitor_tls_info").where({ monitor_id: c }).update({ info_json: "{\"valid\":true}" });
     assert.match((await getFromApiRouter(`/api/badge/${c}/cert-exp?value=30&date=1&z=1`)).body, /No\/Bad Cert/);
+    // Empty validTo with ?date=, and a non-numeric ?value= / daysRemaining: nothing usable to show
+    await R.knex("monitor_tls_info").where({ monitor_id: c }).update({ info_json: "{\"valid\":true,\"certInfo\":{\"validTo\":\"\",\"daysRemaining\":\"unknown\"}}" });
+    for (const query of [ "date=1&e=1", "e=2", "value=abc&e=3" ]) {
+        const res = await getFromApiRouter(`/api/badge/${c}/cert-exp?${query}`);
+        assert.match(res.body, /No\/Bad Cert/, query);
+        assert.doesNotMatch(res.body, /NaN/, query);
+    }
 });
 
 test("deleteMonitor: a monitor that no longer exists is already deleted (ok), another user's is refused", async () => {
@@ -879,4 +886,9 @@ test("deleteMonitor: a monitor that no longer exists is already deleted (ok), an
     await R.exec("DELETE FROM monitor WHERE id = ?", [ mine ]);
     assert.strictEqual(await checkMonitorDeletable(1, mine), false);
     assert.strictEqual(await checkMonitorDeletable(1, 987654321), false);
+    // Orphaned monitor (user deleted, user_id NULL) still exists and is not the caller's
+    const orphan = await insertMonitor({ name: "del-orphan",
+        user_id: 1 });
+    await R.exec("UPDATE monitor SET user_id = NULL WHERE id = ?", [ orphan ]);
+    await assert.rejects(checkMonitorDeletable(1, orphan), /You do not own this monitor/);
 });

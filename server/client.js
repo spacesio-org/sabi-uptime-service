@@ -168,11 +168,12 @@ async function checkMonitorOwner(userID, monitorID) {
  * @throws {Error} When the monitor belongs to another user
  */
 async function checkMonitorDeletable(userID, monitorID) {
-    const ownerID = await R.getCell("SELECT user_id FROM monitor WHERE id = ?", [ monitorID ]);
-    if (ownerID === undefined || ownerID === null) {
+    const row = await R.getRow("SELECT user_id FROM monitor WHERE id = ?", [ monitorID ]);
+    if (!row) {
         return false;
     }
-    if (Number(ownerID) !== Number(userID)) {
+    // An orphaned monitor (user_id NULL after its user was deleted) is not the caller's either
+    if (row.user_id === null || Number(row.user_id) !== Number(userID)) {
         throw new Error("You do not own this monitor.");
     }
     return true;

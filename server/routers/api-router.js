@@ -171,7 +171,8 @@ router.get("/api/badge/:id/status", cache("5 minutes"), async (request, response
             badgeValues.color = badgeConstants.naColor;
         } else {
             const heartbeat = await Monitor.getPreviousHeartbeat(requestedMonitorId);
-            const state = overrideValue !== undefined ? overrideValue : heartbeat.status;
+            // A public monitor without any heartbeat yet has no state ("N/A" badge below)
+            const state = overrideValue !== undefined ? overrideValue : heartbeat?.status;
 
             if (label === undefined) {
                 badgeValues.label = "Status";
@@ -458,13 +459,21 @@ router.get("/api/badge/:id/cert-exp", cache("5 minutes"), async (request, respon
                 requestedMonitorId,
             ]);
 
-            if (!tlsInfoBean) {
+            // A missing, empty or malformed row (parseTlsInfoJSON returns null) is "No/Bad Cert", not an error
+            const parsed = tlsInfoBean ? Monitor.parseTlsInfoJSON(tlsInfoBean.info_json) : null;
+            const tlsInfo = parsed && typeof parsed === "object" ? parsed : null;
+
+            // A valid cert whose shown field is missing or unusable: validTo for ?date=, otherwise the number of days
+            // (?value= or the stored daysRemaining)
+            const shownMissing = date
+                ? !tlsInfo?.certInfo?.validTo
+                : Number.isNaN(parseInt(overrideValue ?? tlsInfo?.certInfo?.daysRemaining));
+
+            if (!tlsInfo || (tlsInfo.valid && shownMissing)) {
                 // return a "No/Bad Cert" badge in naColor (grey), if no cert saved (does not save bad certs?)
                 badgeValues.message = "No/Bad Cert";
                 badgeValues.color = badgeConstants.naColor;
             } else {
-                const tlsInfo = JSON.parse(tlsInfoBean.info_json);
-
                 if (!tlsInfo.valid) {
                     // return a "Bad Cert" badge in naColor (grey), when cert is not valid
                     badgeValues.message = "Bad Cert";
@@ -472,7 +481,10 @@ router.get("/api/badge/:id/cert-exp", cache("5 minutes"), async (request, respon
                 } else {
                     const daysRemaining = parseInt(overrideValue ?? tlsInfo.certInfo.daysRemaining);
 
-                    if (daysRemaining > warnDays) {
+                    if (Number.isNaN(daysRemaining)) {
+                        // ?date= of a valid cert without daysRemaining: the date is shown, its urgency is unknown
+                        badgeValues.color = badgeConstants.naColor;
+                    } else if (daysRemaining > warnDays) {
                         badgeValues.color = upColor;
                     } else if (daysRemaining > downDays) {
                         badgeValues.color = warnColor;
@@ -487,7 +499,7 @@ router.get("/api/badge/:id/cert-exp", cache("5 minutes"), async (request, respon
                         label ?? "Cert Exp.",
                         labelSuffix,
                     ]);
-                    badgeValues.message = filterAndJoin([ prefix, date ? tlsInfo.certInfo.validTo : daysRemaining, suffix ]);
+                    badgeValues.message = filterAndJoin([ prefix, date ? tlsInfo.certInfo?.validTo : daysRemaining, suffix ]);
                 }
             }
         }
@@ -543,8 +555,8 @@ router.get("/api/badge/:id/response", cache("5 minutes"), async (request, respon
                 requestedMonitorId
             );
 
-            if (!heartbeat.ping) {
-                // return a "N/A" badge in naColor (grey), if previous heartbeat has no ping
+            if (!heartbeat?.ping) {
+                // return a "N/A" badge in naColor (grey), if there is no previous heartbeat or it has no ping
 
                 badgeValues.message = "N/A";
                 badgeValues.color = badgeConstants.naColor;

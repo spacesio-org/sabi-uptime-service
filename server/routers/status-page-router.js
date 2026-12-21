@@ -2,6 +2,7 @@ let express = require("express");
 const apicache = require("../modules/apicache");
 const { UptimeKumaServer } = require("../uptime-kuma-server");
 const StatusPage = require("../model/status_page");
+const Heartbeat = require("../model/heartbeat");
 const { allowDevAllOrigin, sendHttpError } = require("../util-server");
 const { R } = require("redbean-node");
 const { badgeConstants } = require("../../src/util");
@@ -84,21 +85,34 @@ router.get("/api/status-page/heartbeat/:slug", cache("1 minutes"), async (reques
             statusPageID
         ]);
 
-        for (let monitorID of monitorIDList) {
-            let list = await R.getAll(`
-                    SELECT * FROM heartbeat
-                    WHERE monitor_id = ?
-                    ORDER BY time DESC
-                    LIMIT 100
-            `, [
-                monitorID,
-            ]);
+        if (monitorIDList.length > 0) {
+            // Last 100 heartbeats of every public monitor in one round trip, bounded per monitor
+            // (avoids N+1 and SELECT *; same rows as `ORDER BY time DESC LIMIT 100` per monitor)
+            const latestRows = await Heartbeat.getLatestRowsByMonitor(monitorIDList, 100, {
+                columns: [ "status", "time", "ping" ],
+            });
 
-            list = R.convertToBeans("heartbeat", list);
-            heartbeatList[monitorID] = list.reverse().map(row => row.toPublicJSON());
+            const rowsByMonitor = new Map();
+            for (const [ monitorID, rows ] of latestRows) {
+                rowsByMonitor.set(monitorID, rows.map(row => ({
+                    status: row.status,
+                    time: row.time,
+                    msg: "",
+                    ping: row.ping,
+                })));
+            }
 
-            const uptimeCalculator = await UptimeCalculator.getUptimeCalculator(monitorID);
-            uptimeList[`${monitorID}_24`] = uptimeCalculator.get24Hour().uptime;
+            for (const monitorID of monitorIDList) {
+                const list = rowsByMonitor.get(Number(monitorID)) || [];
+                heartbeatList[monitorID] = list.slice().reverse();
+            }
+
+            // Active monitors are already in memory, so this loop normally issues no queries.
+            // Calculators of inactive monitors load once each (getUptimeCalculator shares an in-flight init()).
+            for (const monitorID of new Set(monitorIDList)) {
+                const uptimeCalculator = await UptimeCalculator.getUptimeCalculator(monitorID);
+                uptimeList[`${monitorID}_24`] = uptimeCalculator.get24Hour().uptime;
+            }
         }
 
         response.json({
@@ -176,32 +190,25 @@ router.get("/api/status-page/:slug/badge", cache("5 minutes"), async (request, r
         let hasDown = false;
         let hasMaintenance = false;
 
-        for (let monitorID of monitorIDList) {
-            // retrieve the latest heartbeat
-            let beat = await R.getAll(`
-                    SELECT * FROM heartbeat
-                    WHERE monitor_id = ?
-                    ORDER BY time DESC
-                    LIMIT 1
-            `, [
-                monitorID,
-            ]);
+        if (monitorIDList.length > 0) {
+            // retrieve the latest heartbeat status of every monitor in one round trip, bounded per monitor
+            const latestRows = await Heartbeat.getLatestRowsByMonitor(monitorIDList, 1, {
+                columns: [ "status" ],
+            });
+            const latestBeats = [ ...latestRows.values() ].map(rows => rows[0]);
 
-            // to be sure, when corresponding monitor not found
-            if (beat.length === 0) {
-                continue;
+            for (const beat of latestBeats) {
+                // handle status of beat
+                if (beat.status === 3) {
+                    hasMaintenance = true;
+                } else if (beat.status === 2) {
+                    // ignored
+                } else if (beat.status === 1) {
+                    hasUp = true;
+                } else {
+                    hasDown = true;
+                }
             }
-            // handle status of beat
-            if (beat[0].status === 3) {
-                hasMaintenance = true;
-            } else if (beat[0].status === 2) {
-                // ignored
-            } else if (beat[0].status === 1) {
-                hasUp = true;
-            } else {
-                hasDown = true;
-            }
-
         }
 
         const badgeValues = { style };

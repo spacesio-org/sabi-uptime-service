@@ -1,7 +1,11 @@
+const dayjs = require("dayjs");
+dayjs.extend(require("dayjs/plugin/utc"));
 const { BeanModel } = require("redbean-node/dist/bean-model");
 const { R } = require("redbean-node");
 const cheerio = require("cheerio");
 const { UptimeKumaServer } = require("../uptime-kuma-server");
+const Monitor = require("./monitor");
+const Heartbeat = require("./heartbeat");
 const jsesc = require("jsesc");
 const googleAnalytics = require("../google-analytics");
 const { marked } = require("marked");
@@ -68,7 +72,7 @@ class StatusPage extends BeanModel {
      * @returns {Promise<string>} the rendered html
      */
     static async renderRSS(statusPage, slug) {
-        const { heartbeats, statusDescription } = await StatusPage.getRSSPageData(statusPage);
+        let { heartbeats, statusDescription } = await StatusPage.getRSSPageData(statusPage);
 
         let proto = config.isSSL ? "https" : "http";
         let host = `${proto}://${config.hostname || "localhost"}:${config.port}/status/${slug}`;
@@ -81,16 +85,91 @@ class StatusPage extends BeanModel {
             updated: new Date(), // optional, default = today
         });
 
+        const downSince = await StatusPage.getDownSince(heartbeats.map(heartbeat => heartbeat.id));
+
+        // A monitor listed in several public groups is one outage: one item per monitor (unique guid)
+        const seenMonitors = new Set();
+        heartbeats = heartbeats.filter(heartbeat => {
+            if (seenMonitors.has(Number(heartbeat.id))) {
+                return false;
+            }
+            seenMonitors.add(Number(heartbeat.id));
+            return true;
+        });
+
         heartbeats.forEach(heartbeat => {
+            // When the monitor went down (its latest status change), not the time of its latest beat
+            const since = downSince.get(Number(heartbeat.id)) ?? heartbeat.time;
             feed.addItem({
                 title: `${heartbeat.name} is down`,
-                description: `${heartbeat.name} has been down since ${heartbeat.time}`,
-                id: heartbeat.monitorID,
-                date: new Date(heartbeat.time),
+                description: `${heartbeat.name} has been down since ${since}`,
+                // One stable item per outage: monitor id + down-since time. (`monitorID` does not exist on
+                // these objects, which left every item without a <guid>.)
+                id: `${heartbeat.id}-${since}`,
+                // Heartbeat times are stored in UTC ("YYYY-MM-DD HH:mm:ss"); new Date() read them as server-local time
+                date: dayjs.utc(since).toDate(),
             });
         });
 
         return feed.rss2();
+    }
+
+    /**
+     * Time each monitor went down:
+     * - the time of its latest important (status change) heartbeat, when that beat is DOWN (batched, one
+     *   bounded `LIMIT 1` branch per monitor on monitor_important_time_index, UNION ALL per 200 monitors);
+     * - otherwise (events cleared, or the change beat purged by retention) the oldest beat after its latest
+     *   non-DOWN beat. This stays the same for the outage until retention deletes the outage's first beats;
+     *   from then on it moves with the oldest retained beat.
+     * @param {number[]} monitorIDs IDs of DOWN monitors
+     * @returns {Promise<Map<number, string>>} Down-since time per monitor ID (absent when unknown)
+     */
+    static async getDownSince(monitorIDs) {
+        const result = new Map();
+        const uniqueIDs = [ ...new Set(monitorIDs.map(Number)) ].filter(id => Number.isInteger(id));
+
+        for (let i = 0; i < uniqueIDs.length; i += 200) {
+            const chunk = uniqueIDs.slice(i, i + 200);
+            const sql = chunk.map((_, index) => `
+                SELECT * FROM (
+                    SELECT monitor_id, status, time FROM heartbeat
+                    WHERE monitor_id = ? AND important = 1
+                    ORDER BY time DESC, id DESC
+                    LIMIT 1
+                ) AS latest_important_${index}
+            `).join(" UNION ALL ");
+            for (const row of await R.getAll(sql, chunk)) {
+                if (row.status === DOWN) {
+                    result.set(Number(row.monitor_id), row.time);
+                }
+            }
+        }
+
+        for (const monitorID of uniqueIDs) {
+            if (result.has(monitorID)) {
+                continue;
+            }
+            // Both reads walk monitor_time_index and stop at the first match (no full-history scan):
+            // the latest non-DOWN beat, then the first beat after it
+            const lastNotDown = await R.getRow(`
+                SELECT id, time FROM heartbeat
+                WHERE monitor_id = ? AND status <> ?
+                ORDER BY time DESC, id DESC
+                LIMIT 1
+            `, [ monitorID, DOWN ]);
+            const first = lastNotDown
+                ? await R.getRow(`
+                    SELECT time FROM heartbeat
+                    WHERE monitor_id = ? AND (time > ? OR (time = ? AND id > ?))
+                    ORDER BY time ASC, id ASC
+                    LIMIT 1
+                `, [ monitorID, lastNotDown.time, lastNotDown.time, lastNotDown.id ])
+                : await R.getRow("SELECT time FROM heartbeat WHERE monitor_id = ? ORDER BY time ASC, id ASC LIMIT 1", [ monitorID ]);
+            if (first) {
+                result.set(monitorID, first.time);
+            }
+        }
+        return result;
     }
 
     /**
@@ -228,10 +307,33 @@ class StatusPage extends BeanModel {
 
         let heartbeats = [];
 
-        for (let groupBean of list) {
-            let monitorGroup = await groupBean.toPublicJSON(showTags, config?.showCertificateExpiry);
+        // Preload monitor lists, tags and certificate expiry in batch across all groups
+        const monitorLists = await Promise.all(list.map(groupBean => groupBean.getMonitorList()));
+        const allMonitors = monitorLists.flat();
+        const preloadData = await Monitor.preparePublicPreloadData(allMonitors, showTags, config?.showCertificateExpiry);
+
+        const publicMonitors = [];
+        for (let i = 0; i < list.length; i++) {
+            let monitorGroup = await list[i].toPublicJSON(showTags, config?.showCertificateExpiry, preloadData, monitorLists[i]);
             for (const monitor of monitorGroup.monitorList) {
-                const heartbeat = await R.findOne("heartbeat", "monitor_id = ? ORDER BY time DESC", [ monitor.id ]);
+                publicMonitors.push(monitor);
+            }
+        }
+
+        if (publicMonitors.length > 0) {
+            // Latest heartbeat per monitor in one round trip, bounded per monitor
+            // (same row as `ORDER BY time DESC LIMIT 1` per monitor)
+            const latestRows = await Heartbeat.getLatestRowsByMonitor(publicMonitors.map(monitor => monitor.id), 1, {
+                columns: [ "status", "time" ],
+            });
+
+            const latestByMonitor = new Map();
+            for (const [ monitorID, rows ] of latestRows) {
+                latestByMonitor.set(monitorID, rows[0]);
+            }
+
+            for (const monitor of publicMonitors) {
+                const heartbeat = latestByMonitor.get(Number(monitor.id));
                 if (heartbeat) {
                     heartbeats.push({
                         ...monitor,
@@ -282,8 +384,13 @@ class StatusPage extends BeanModel {
             statusPage.id
         ]);
 
-        for (let groupBean of list) {
-            let monitorGroup = await groupBean.toPublicJSON(showTags, config?.showCertificateExpiry);
+        // Preload monitor lists, tags and certificate expiry in batch across all groups
+        const monitorLists = await Promise.all(list.map(groupBean => groupBean.getMonitorList()));
+        const allMonitors = monitorLists.flat();
+        const preloadData = await Monitor.preparePublicPreloadData(allMonitors, showTags, config?.showCertificateExpiry);
+
+        for (let i = 0; i < list.length; i++) {
+            let monitorGroup = await list[i].toPublicJSON(showTags, config?.showCertificateExpiry, preloadData, monitorLists[i]);
             publicGroupList.push(monitorGroup);
         }
 

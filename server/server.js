@@ -88,6 +88,7 @@ const app = server.app;
 log.debug("server", "Importing Monitor");
 const Monitor = require("./model/monitor");
 const User = require("./model/user");
+const { UptimeCalculator } = require("./uptime-calculator");
 
 log.debug("server", "Importing Settings");
 const { getSettings, setSettings, setting, initJWTSecret, checkLogin, doubleCheckPassword, shake256, SHAKE256_LENGTH, allowDevAllOrigin,
@@ -132,7 +133,7 @@ const twoFAVerifyOptions = {
 const testMode = !!args["test"] || false;
 
 // Must be after io instantiation
-const { sendNotificationList, sendHeartbeatList, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
+const { sendNotificationList, sendHeartbeatList, sendHeartbeatListBatch, getImportantHeartbeatListCount, getImportantHeartbeatListPaged, getMonitorBeats, checkMonitorOwner, checkMonitorDeletable, clearEvents, clearHeartbeats, clearStatistics, sendInfo, sendProxyList, sendDockerHostList, sendAPIKeyList, sendRemoteBrowserList, sendMonitorTypeList } = require("./client");
 const { statusPageSocketHandler } = require("./socket-handlers/status-page-socket-handler");
 const { databaseSocketHandler } = require("./socket-handlers/database-socket-handler");
 const { remoteBrowserSocketHandler } = require("./socket-handlers/remote-browser-socket-handler");
@@ -739,6 +740,11 @@ let needSetup = false;
                     }
                 }
 
+                // The parent group must be one of the user's own monitors
+                if (monitor.parent != null) {
+                    await checkParentGroup(socket.userID, monitor.parent);
+                }
+
                 bean.import(monitor);
                 bean.user_id = socket.userID;
 
@@ -787,11 +793,18 @@ let needSetup = false;
                 }
 
                 // Check if Parent is Descendant (would cause endless loop)
-                if (monitor.parent !== null) {
-                    const childIDs = await Monitor.getAllChildrenIDs(monitor.id);
-                    if (childIDs.includes(monitor.parent)) {
+                if (monitor.parent != null) {
+                    // A monitor cannot be its own parent (a one-monitor cycle)
+                    if (Number(monitor.parent) === Number(monitor.id)) {
                         throw new Error("Invalid Monitor Group");
                     }
+                    // Compared as numbers: a parent sent as a string skipped this check
+                    const childIDs = await Monitor.getAllChildrenIDs(monitor.id);
+                    if (childIDs.map(Number).includes(Number(monitor.parent))) {
+                        throw new Error("Invalid Monitor Group");
+                    }
+                    // The parent group must be one of the user's own monitors
+                    await checkParentGroup(socket.userID, monitor.parent);
                 }
 
                 // Remove children if monitor type has changed (from group to non-group)
@@ -958,17 +971,20 @@ let needSetup = false;
 
                 log.info("monitor", `Get Monitor: ${monitorID} User ID: ${socket.userID}`);
 
-                let monitor = await R.findOne("monitor", " id = ? AND user_id = ? ", [
-                    monitorID,
-                    socket.userID,
-                ]);
-                const monitorData = [{ id: monitor.id,
-                    active: monitor.active
-                }];
-                const preloadData = await Monitor.preparePreloadData(monitorData);
+                // Same loading as the monitor list (preload input includes `name`, so pathName no longer
+                // ends in "undefined"); scoped to the user's own monitors. getMonitorJSONList() without an ID
+                // would load every monitor, so a missing ID is rejected first.
+                if (!monitorID) {
+                    throw new Error("Monitor not found");
+                }
+                const monitorList = await server.getMonitorJSONList(socket.userID, monitorID);
+                const monitor = monitorList[monitorID];
+                if (!monitor) {
+                    throw new Error("Monitor not found");
+                }
                 callback({
                     ok: true,
-                    monitor: monitor.toJSON(preloadData),
+                    monitor,
                 });
 
             } catch (e) {
@@ -985,22 +1001,8 @@ let needSetup = false;
 
                 log.info("monitor", `Get Monitor Beats: ${monitorID} User ID: ${socket.userID}`);
 
-                if (period == null) {
-                    throw new Error("Invalid period.");
-                }
-
-                const sqlHourOffset = Database.sqlHourOffset();
-
-                let list = await R.getAll(`
-                    SELECT *
-                    FROM heartbeat
-                    WHERE monitor_id = ?
-                      AND time > ${sqlHourOffset}
-                    ORDER BY time ASC
-                `, [
-                    monitorID,
-                    -period,
-                ]);
+                // Scoped to the user's own monitors
+                let list = await getMonitorBeats(socket.userID, monitorID, period);
 
                 callback({
                     ok: true,
@@ -1061,6 +1063,11 @@ let needSetup = false;
 
                 log.info("manage", `Delete Monitor: ${monitorID} User ID: ${socket.userID}`);
 
+                // Check ownership before stopping the running monitor (another user's monitor was stopped
+                // in memory even though the scoped DELETE below then removed nothing). A monitor that no longer
+                // exists (double click, second tab) is already deleted: no error, as before.
+                await checkMonitorDeletable(socket.userID, monitorID);
+
                 if (monitorID in server.monitorList) {
                     await server.monitorList[monitorID].stop();
                     delete server.monitorList[monitorID];
@@ -1072,6 +1079,9 @@ let needSetup = false;
                     monitorID,
                     socket.userID,
                 ]);
+
+                // Drop the deleted monitor's in-memory uptime data (it was kept until restart)
+                await UptimeCalculator.remove(monitorID);
 
                 // Fix #2880
                 apicache.clear();
@@ -1192,6 +1202,9 @@ let needSetup = false;
             try {
                 checkLogin(socket);
 
+                // Only on the user's own monitor
+                await checkMonitorOwner(socket.userID, monitorID);
+
                 await R.exec("INSERT INTO monitor_tag (tag_id, monitor_id, value) VALUES (?, ?, ?)", [
                     tagID,
                     monitorID,
@@ -1215,6 +1228,9 @@ let needSetup = false;
         socket.on("editMonitorTag", async (tagID, monitorID, value, callback) => {
             try {
                 checkLogin(socket);
+
+                // Only on the user's own monitor
+                await checkMonitorOwner(socket.userID, monitorID);
 
                 await R.exec("UPDATE monitor_tag SET value = ? WHERE tag_id = ? AND monitor_id = ?", [
                     value,
@@ -1240,6 +1256,9 @@ let needSetup = false;
             try {
                 checkLogin(socket);
 
+                // Only on the user's own monitor
+                await checkMonitorOwner(socket.userID, monitorID);
+
                 await R.exec("DELETE FROM monitor_tag WHERE tag_id = ? AND monitor_id = ? AND value = ?", [
                     tagID,
                     monitorID,
@@ -1264,14 +1283,8 @@ let needSetup = false;
             try {
                 checkLogin(socket);
 
-                let count;
-                if (monitorID == null) {
-                    count = await R.count("heartbeat", "important = 1");
-                } else {
-                    count = await R.count("heartbeat", "monitor_id = ? AND important = 1", [
-                        monitorID,
-                    ]);
-                }
+                // Scoped to the user's own monitors
+                let count = await getImportantHeartbeatListCount(socket.userID, monitorID);
 
                 callback({
                     ok: true,
@@ -1289,30 +1302,8 @@ let needSetup = false;
             try {
                 checkLogin(socket);
 
-                let list;
-                if (monitorID == null) {
-                    list = await R.find("heartbeat", `
-                        important = 1
-                        ORDER BY time DESC
-                        LIMIT ?
-                        OFFSET ?
-                    `, [
-                        count,
-                        offset,
-                    ]);
-                } else {
-                    list = await R.find("heartbeat", `
-                        monitor_id = ?
-                        AND important = 1
-                        ORDER BY time DESC
-                        LIMIT ?
-                        OFFSET ?
-                    `, [
-                        monitorID,
-                        count,
-                        offset,
-                    ]);
-                }
+                // Scoped to the user's own monitors
+                let list = await getImportantHeartbeatListPaged(socket.userID, monitorID, offset, count);
 
                 callback({
                     ok: true,
@@ -1523,11 +1514,8 @@ let needSetup = false;
 
                 log.info("manage", `Clear Events Monitor: ${monitorID} User ID: ${socket.userID}`);
 
-                await R.exec("UPDATE heartbeat SET msg = ?, important = ? WHERE monitor_id = ? ", [
-                    "",
-                    "0",
-                    monitorID,
-                ]);
+                // Only the user's own monitor
+                await clearEvents(socket.userID, monitorID);
 
                 callback({
                     ok: true,
@@ -1547,9 +1535,8 @@ let needSetup = false;
 
                 log.info("manage", `Clear Heartbeats Monitor: ${monitorID} User ID: ${socket.userID}`);
 
-                await R.exec("DELETE FROM heartbeat WHERE monitor_id = ?", [
-                    monitorID
-                ]);
+                // Only the user's own monitor
+                await clearHeartbeats(socket.userID, monitorID);
 
                 await sendHeartbeatList(socket, monitorID, true, true);
 
@@ -1571,14 +1558,20 @@ let needSetup = false;
 
                 log.info("manage", `Clear Statistics User ID: ${socket.userID}`);
 
-                await R.exec("DELETE FROM heartbeat");
-                await R.exec("DELETE FROM stat_daily");
-                await R.exec("DELETE FROM stat_hourly");
-                await R.exec("DELETE FROM stat_minutely");
+                // Only the user's own monitors (this deleted every user's heartbeats and statistics)
+                await clearStatistics(socket.userID);
 
-                // Restart all monitors to reset the stats
+                // Restart the user's monitors to reset the stats (restartMonitor rejects other users' monitors)
                 for (let monitorID in server.monitorList) {
-                    await restartMonitor(socket.userID, monitorID);
+                    // Paused monitors stay in monitorList; restarting them would unpause them
+                    if (server.monitorList[monitorID].user_id === socket.userID && server.monitorList[monitorID].active) {
+                        // One failing restart (e.g. deleted meanwhile) must not leave the others stopped
+                        try {
+                            await restartMonitor(socket.userID, monitorID);
+                        } catch (e) {
+                            log.error("manage", `Cannot restart monitor ${monitorID} after clearing statistics: ${e.message}`);
+                        }
+                    }
                 }
 
                 callback({
@@ -1675,6 +1668,21 @@ async function updateMonitorNotification(monitorID, notificationIDList) {
 }
 
 /**
+ * Check that a monitor's parent group is one of the user's own monitors
+ * @param {number} userID ID of the logged-in user
+ * @param {number} parentID Parent monitor ID
+ * @returns {Promise<void>}
+ * @throws {Error} "Invalid Monitor Group" when it is not
+ */
+async function checkParentGroup(userID, parentID) {
+    try {
+        await checkMonitorOwner(userID, parentID);
+    } catch (e) {
+        throw new Error("Invalid Monitor Group");
+    }
+}
+
+/**
  * Check if a given user owns a specific monitor
  * @param {number} userID ID of user to check
  * @param {number} monitorID ID of monitor to check
@@ -1682,14 +1690,8 @@ async function updateMonitorNotification(monitorID, notificationIDList) {
  * @throws {Error} The specified user does not own the monitor
  */
 async function checkOwner(userID, monitorID) {
-    let row = await R.getRow("SELECT id FROM monitor WHERE id = ? AND user_id = ? ", [
-        monitorID,
-        userID,
-    ]);
-
-    if (! row) {
-        throw new Error("You do not own this monitor.");
-    }
+    // Single implementation shared with the heartbeat / chart handlers
+    await checkMonitorOwner(userID, monitorID);
 }
 
 /**
@@ -1717,13 +1719,32 @@ async function afterLogin(socket, user) {
 
     await StatusPage.sendStatusPageList(io, socket);
 
-    const monitorPromises = [];
-    for (let monitorID in monitorList) {
-        monitorPromises.push(sendHeartbeatList(socket, monitorID));
-        monitorPromises.push(Monitor.sendStats(io, monitorID, user.id));
+    // Heartbeat history and certificate info of all monitors are loaded in batch
+    // instead of one heartbeat query and one monitor_tls_info query per monitor
+    const monitorIDList = Object.keys(monitorList);
+    // Handled right away so a failure while the cert preload is awaited is not an unhandled rejection
+    let heartbeatListError = null;
+    const heartbeatListPromise = sendHeartbeatListBatch(socket, monitorIDList).catch((e) => {
+        heartbeatListError = e;
+    });
+
+    // On failure fall back to the per-monitor certificate query (certInfoMap = null)
+    let certInfoMap = null;
+    try {
+        certInfoMap = await Monitor.getTlsInfoJSONMap(monitorIDList);
+    } catch (e) {
+        log.error("server", "Cannot preload certificate info: " + e.message);
+    }
+
+    const monitorPromises = [ heartbeatListPromise ];
+    for (let monitorID of monitorIDList) {
+        monitorPromises.push(Monitor.sendStats(io, monitorID, user.id, certInfoMap));
     }
 
     await Promise.all(monitorPromises);
+    if (heartbeatListError) {
+        throw heartbeatListError;
+    }
 
     // Set server timezone from client browser if not set
     // It should be run once only

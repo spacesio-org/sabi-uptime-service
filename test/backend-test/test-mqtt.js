@@ -5,6 +5,8 @@ const mqtt = require("mqtt");
 const { MqttMonitorType } = require("../../server/monitor-types/mqtt");
 const { UP, PENDING } = require("../../src/util");
 
+const HIVEMQ_IMAGE = "hivemq/hivemq-ce:2025.5";
+
 /**
  * Runs an MQTT test with the
  * @param  {string} mqttSuccessMessage the message that the monitor expects
@@ -13,7 +15,9 @@ const { UP, PENDING } = require("../../src/util");
  * @returns {Promise<Heartbeat>} the heartbeat produced by the check
  */
 async function testMqtt(mqttSuccessMessage, mqttCheckType, receivedMessage) {
-    const hiveMQContainer = await new HiveMQContainer().start();
+    // The library default (hivemq/hivemq-ce:2023.5) exits before logging "Started HiveMQ" on current
+    // GitHub-hosted runners, failing every MQTT test; a current CE release starts normally.
+    const hiveMQContainer = await new HiveMQContainer(HIVEMQ_IMAGE).start();
     const connectionString = hiveMQContainer.getConnectionString();
     const mqttMonitorType = new MqttMonitorType();
     const monitor = {

@@ -9,14 +9,18 @@ class Group extends BeanModel {
      * @param {boolean} showTags Should the JSON include monitor tags
      * @param {boolean} certExpiry Should JSON include info about
      * certificate expiry?
+     * @param {object|null} preloadData Batch-preloaded tags / cert expiry info for toPublicJSON
+     * @param {Bean[]|null} monitorBeanList Optional preloaded monitor list (avoids a duplicate query)
      * @returns {Promise<object>} Object ready to parse
      */
-    async toPublicJSON(showTags = false, certExpiry = false) {
-        let monitorBeanList = await this.getMonitorList();
+    async toPublicJSON(showTags = false, certExpiry = false, preloadData = null, monitorBeanList = null) {
+        if (!monitorBeanList) {
+            monitorBeanList = await this.getMonitorList();
+        }
         let monitorList = [];
 
         for (let bean of monitorBeanList) {
-            monitorList.push(await bean.toPublicJSON(showTags, certExpiry));
+            monitorList.push(await bean.toPublicJSON(showTags, certExpiry, preloadData));
         }
 
         return {
@@ -32,8 +36,11 @@ class Group extends BeanModel {
      * @returns {Promise<Bean[]>} List of monitors
      */
     async getMonitorList() {
+        // Only project the columns consumed by Monitor.toPublicJSON()
         return R.convertToBeans("monitor", await R.getAll(`
-            SELECT monitor.*, monitor_group.send_url, monitor_group.custom_url FROM monitor, monitor_group
+            SELECT monitor.id, monitor.name, monitor.type, monitor.url,
+                monitor_group.send_url, monitor_group.custom_url
+            FROM monitor, monitor_group
             WHERE monitor.id = monitor_group.monitor_id
             AND group_id = ?
             ORDER BY monitor_group.weight

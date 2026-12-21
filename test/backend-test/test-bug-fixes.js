@@ -676,6 +676,8 @@ test("security: monitor tag add/edit/delete and delete monitor check ownership (
     const deleteBody = source.slice(source.indexOf("socket.on(\"deleteMonitor\""), source.indexOf("socket.on(", source.indexOf("socket.on(\"deleteMonitor\"") + 10));
     assert.ok(deleteBody.indexOf("checkMonitorDeletable") > 0, "delete checks ownership");
     assert.ok(deleteBody.indexOf("checkMonitorDeletable") < deleteBody.indexOf(".stop()"), "ownership checked before stopping the monitor");
+    // An already-deleted monitor answers ok before anything is stopped, cleared or emitted
+    assert.match(deleteBody, /if \(!await checkMonitorDeletable\(socket\.userID, monitorID\)\) \{[^}]*ok: true[^}]*\}\);\s*return;/);
     assert.match(deleteBody, /UptimeCalculator\.remove\(monitorID\)/, "calculator dropped on delete");
 });
 

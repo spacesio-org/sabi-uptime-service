@@ -463,7 +463,10 @@ router.get("/api/badge/:id/cert-exp", cache("5 minutes"), async (request, respon
             const parsed = tlsInfoBean ? Monitor.parseTlsInfoJSON(tlsInfoBean.info_json) : null;
             const tlsInfo = parsed && typeof parsed === "object" ? parsed : null;
 
-            if (!tlsInfo || (tlsInfo.valid && overrideValue === undefined && tlsInfo.certInfo?.daysRemaining == null)) {
+            // A valid cert whose shown field is missing (validTo for ?date=, otherwise daysRemaining unless ?value= overrides it)
+            const shownValue = date ? tlsInfo?.certInfo?.validTo : (overrideValue ?? tlsInfo?.certInfo?.daysRemaining);
+
+            if (!tlsInfo || (tlsInfo.valid && shownValue == null)) {
                 // return a "No/Bad Cert" badge in naColor (grey), if no cert saved (does not save bad certs?)
                 badgeValues.message = "No/Bad Cert";
                 badgeValues.color = badgeConstants.naColor;

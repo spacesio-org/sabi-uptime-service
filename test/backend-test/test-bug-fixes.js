@@ -844,3 +844,29 @@ test("sendHeartbeatListBatch: a failing batch falls back to per-monitor lists; R
     assert.strictEqual(withDate.status, 200);
     assert.match(withDate.body, /<svg/);
 });
+
+test("cert-exp badge: ?date= shows validTo when only daysRemaining is missing; no certInfo gives No/Bad Cert", async () => {
+    const c = await insertMonitor({ name: "certexp-date" });
+    await insertPublicStatusPage("certexp-date-page", [ c ]);
+    await R.knex("monitor_tls_info").insert({ monitor_id: c,
+        info_json: "{\"valid\":true,\"certInfo\":{\"validTo\":\"2027-01-01\"}}" });
+    const withDate = await getFromApiRouter(`/api/badge/${c}/cert-exp?date=true`);
+    assert.strictEqual(withDate.status, 200);
+    assert.match(withDate.body, /2027-01-01/);
+    assert.doesNotMatch(withDate.body, /No\/Bad Cert/);
+    // Days are still "No/Bad Cert" without daysRemaining
+    assert.match((await getFromApiRouter(`/api/badge/${c}/cert-exp?y=1`)).body, /No\/Bad Cert/);
+
+    // ?value= with ?date= and no certInfo: nothing to show, so No/Bad Cert (was an empty message)
+    await R.knex("monitor_tls_info").where({ monitor_id: c }).update({ info_json: "{\"valid\":true}" });
+    assert.match((await getFromApiRouter(`/api/badge/${c}/cert-exp?value=30&date=1&z=1`)).body, /No\/Bad Cert/);
+});
+
+test("deleteMonitor: a monitor that no longer exists is not an ownership error (server.js handler)", async () => {
+    const fs = require("fs");
+    const source = fs.readFileSync(path.join(ROOT, "server/server.js"), "utf8");
+    const start = source.indexOf("socket.on(\"deleteMonitor\"");
+    const body = source.slice(start, source.indexOf("socket.on(", start + 10));
+    // The ownership check only runs when the row exists; a missing row falls through to the scoped DELETE (ok)
+    assert.match(body, /if \(await R\.getCell\("SELECT 1 FROM monitor WHERE id = \?", \[ monitorID \]\)\) \{\s*await checkMonitorOwner\(socket\.userID, monitorID\);\s*\}/);
+});

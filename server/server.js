@@ -1064,8 +1064,11 @@ let needSetup = false;
                 log.info("manage", `Delete Monitor: ${monitorID} User ID: ${socket.userID}`);
 
                 // Check ownership before stopping the running monitor (another user's monitor was stopped
-                // in memory even though the scoped DELETE below then removed nothing)
-                await checkMonitorOwner(socket.userID, monitorID);
+                // in memory even though the scoped DELETE below then removed nothing). A monitor that no longer
+                // exists (double click, second tab) is already deleted: no error, as before.
+                if (await R.getCell("SELECT 1 FROM monitor WHERE id = ?", [ monitorID ])) {
+                    await checkMonitorOwner(socket.userID, monitorID);
+                }
 
                 if (monitorID in server.monitorList) {
                     await server.monitorList[monitorID].stop();
